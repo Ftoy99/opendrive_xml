@@ -51,6 +51,10 @@ pub struct MapOptions {
     pub connected_only: bool = false
     /// Off: `LaneMap.road_edges` stays empty, which saves up to half of the time.
     pub road_edges: bool = true
+    /// For simulators in two dimensions: roads open each other's edges where they cross at any height, as
+    /// at a junction. Else the edges of a bridge lie across the lanes below, seen from above. Lanes and
+    /// heights stay the same.
+    pub flat: bool = false
 }
 
 /// A driving lane of one lane section, or a bike lane. Other lanes are named by their position in
@@ -258,7 +262,7 @@ pub fn Document.lane_map(doc: Document, options: MapOptions) -> LaneMap fails { 
     map.marks = place_signals(doc, net, successors, new_index, mut map, mut skipped)
     place_objects(doc, mut map, mut skipped)
     if options.road_edges {
-        road_edges(net, mut map)?
+        road_edges(net, options.flat, mut map)?
     }
     check_map(map)?
     skipped.for_each { what, times => map.report.skipped.push(Skipped { what: what.clone(), count: times }) }

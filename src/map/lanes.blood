@@ -608,8 +608,7 @@ priv fn add_strips(section: Section, stations: Stations, mut net: Net) {
 
 /// The lane `id` of a road's first or last section, as (section, position in it).
 priv fn find_lane(road: Road, at_end: bool, id: i64) -> (u64, u64) fails { Error } {
-    let si = if at_end { road.sections.len() - 1 } else { 0 }
-    find_in(road, si, id)?
+    find_in(road, end_of(road, at_end), id)?
 }
 
 priv fn find_in(road: Road, si: u64, id: i64) -> (u64, u64) fails { Error } {
@@ -619,6 +618,35 @@ priv fn find_in(road: Road, si: u64, id: i64) -> (u64, u64) fails { Error } {
         }
     }
     fail bad_lane(.Reference, road.id, id, "a link names a lane that does not exist")
+}
+
+/// Whether a lane of this type is one of the lane map.
+priv fn is_mapped(kind: str) -> bool {
+    is_driving(kind) || kind == "biking"
+}
+
+priv fn kind_of(section: Section, id: i64) -> Option<str> {
+    for lane in section.lanes {
+        if lane.id == id {
+            return .Some(lane.kind.clone())
+        }
+    }
+    .None
+}
+
+/// The first or last lane section of a road.
+priv fn end_of(road: Road, at_end: bool) -> u64 {
+    if at_end { road.sections.len() - 1 } else { 0 }
+}
+
+/// Counts a link from a lane that the map has no use for to a lane that is not there. Such a link of
+/// a lane of the map is a fault.
+priv fn leads_nowhere(kind: str, to: Section, id: i64, mut skipped: Map<str, u64>) -> bool {
+    let nowhere = !is_mapped(kind) && kind_of(to, id).is_none()
+    if nowhere {
+        count(mut skipped, "link of a non-driving lane to no lane")
+    }
+    nowhere
 }
 
 /// One side of a lane link: a lane and which of its ends (in road s) touches the other.
@@ -706,6 +734,9 @@ priv fn add_links(doc: Document, mut net: Net, mut skipped: Map<str, u64>) fails
                     for target in targets {
                         if inside {
                             let next = if at_end { si + 1 } else { si - 1 }
+                            if leads_nowhere(lane.kind, road.sections[next], target, mut skipped) {
+                                continue
+                            }
                             let (s, p) = find_in(road, next, target)?
                             link(doc, here, LinkSide { road: r, section: s, position: p, at_end: !at_end }, mut net, mut skipped)?
                             continue
@@ -713,6 +744,10 @@ priv fn add_links(doc: Document, mut net: Net, mut skipped: Map<str, u64>) fails
                         match end_link {
                             .Some(l) if !l.junction => {
                                 let other = road_index(ids, l.id, road.id)?
+                                let to: view Section = doc.roads[other].sections[end_of(doc.roads[other], l.at_end)]
+                                if leads_nowhere(lane.kind, to, target, mut skipped) {
+                                    continue
+                                }
                                 let (s, p) = find_lane(doc.roads[other], l.at_end, target)?
                                 link(doc, here, LinkSide { road: other, section: s, position: p, at_end: l.at_end }, mut net, mut skipped)?
                             },
@@ -741,6 +776,15 @@ priv fn add_links(doc: Document, mut net: Net, mut skipped: Map<str, u64>) fails
             },
         }
         for l in c.links {
+            // A link with one end at a lane that is there but not of the map may miss the other.
+            let a_side: view Section = doc.roads[from].sections[end_of(doc.roads[from], from_end)]
+            let b_side: view Section = doc.roads[via].sections[end_of(doc.roads[via], c.at_end)]
+            if kind_of(a_side, l.0) is .Some(kind) && leads_nowhere(kind, b_side, l.1, mut skipped) {
+                continue
+            }
+            if kind_of(b_side, l.1) is .Some(kind) && leads_nowhere(kind, a_side, l.0, mut skipped) {
+                continue
+            }
             let (s, p) = find_lane(doc.roads[from], from_end, l.0)?
             let (vs, vp) = find_lane(doc.roads[via], c.at_end, l.1)?
             let a = LinkSide { road: from, section: s, position: p, at_end: from_end }

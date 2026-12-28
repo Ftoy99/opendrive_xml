@@ -15,8 +15,11 @@ pub const MAX_ROADS: u64 = 1000000
 pub const MAX_SECTION_LANES: u64 = 32
 /// Metres.
 pub const MAX_ROAD_LENGTH: f64 = 100000.0
-/// Any number in the file.
+/// Any number in the file. The `b`, `c` and `d` of a very short `width` may be larger.
 pub const MAX_NUMBER: f64 = 10000000.0
+/// Largest `b`, `c` or `d` of a `width`. Borders are turned into widths by moving these along the road,
+/// which stays finite below it.
+pub const MAX_WIDTH_NUMBER: f64 = 100000000000000000000.0
 /// Total heading change of one arc or spiral, in radians.
 pub const MAX_TURN: f64 = 100.0
 /// Largest step between the end of one plan view record and the start of the next, in metres.

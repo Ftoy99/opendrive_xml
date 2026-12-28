@@ -158,3 +158,137 @@ test "heights and objects with something missing are counted, and the file is re
     }
     assert doc.lane_map(.{})?.walls.is_empty()
 }
+
+/// A road of 200 m with a driving lane and, outside it, a shoulder in the sections that start at
+/// `starts`. `inner` and `outer` are their `<width>` or `<border>` records.
+fn shoulder_road(rule: str, starts: [str], inner: [str], outer: [str]) -> str {
+    let sections = ""
+    for i in 0..starts.len() {
+        let first = "type=\"driving\">${inner[i]}</lane>"
+        let second = "type=\"shoulder\">${outer[i]}</lane>"
+        let lanes = if rule == "RHT" {
+            "<right><lane id=\"-1\" $first<lane id=\"-2\" $second</right>"
+        } else {
+            "<left><lane id=\"2\" $second<lane id=\"1\" $first</left>"
+        }
+        sections.push("<laneSection s=\"${starts[i]}\">$lanes</laneSection>")
+    }
+    "<OpenDRIVE><road id=\"1\" length=\"200\" rule=\"$rule\"><planView><geometry s=\"0\" x=\"0\" y=\"0\" hdg=\"0\" length=\"200\"><line/></geometry></planView><lanes>$sections</lanes></road></OpenDRIVE>"
+}
+
+fn width_of(s: str, a: str, b: str, c: str, d: str) -> str {
+    "<width sOffset=\"$s\" a=\"$a\" b=\"$b\" c=\"$c\" d=\"$d\"/>"
+}
+
+/// A border 5 m out, on the side of the lanes.
+fn five_out(rule: str, s: str) -> str {
+    "<border sOffset=\"$s\" a=\"${if rule == "RHT" { "-5" } else { "5" }}\" b=\"0\" c=\"0\" d=\"0\"/>"
+}
+
+/// Every width is a number, so is every place asked for, past both ends too, and what is written
+/// reads back.
+fn holds_up(doc: Document) fails { Error } {
+    let road = doc.roads[0].clone()
+    for section in road.sections {
+        for lane in section.lanes {
+            for p in lane.widths {
+                assert std.f64.is_finite(p.a) && std.f64.is_finite(p.b) && std.f64.is_finite(p.c) && std.f64.is_finite(p.d)
+            }
+        }
+    }
+    let index = doc.road_index()?
+    let places: [f64; 6] = [-100.0, 0.0, 100.0000005, 150.0, 200.0, 300.0]
+    for s in places {
+        for border in road.borders_at(s) {
+            assert std.f64.is_finite(border)
+        }
+        let p = road.pose_at(s, 1.0)
+        assert std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+        for place in index.near(doc, s, 1.0, 5.0) {
+            assert std.f64.is_finite(place.s) && std.f64.is_finite(place.t) && std.f64.is_finite(place.z) && std.f64.is_finite(place.distance)
+        }
+    }
+    let again = parse(doc.write()?)?
+    assert again.roads == doc.roads
+}
+
+test "a width record with no length has a largest number too, both sides" {
+    let flat = width_of("0", "3.5", "0", "0", "0")
+    let sides: [str; 2] = ["RHT", "LHT"]
+    for rule in sides {
+        // At the end of the road, next to a lane given by its border.
+        let at_end = shoulder_road(rule, ["0"], ["$flat${width_of("200", "3.5", "0", "1e308", "0")}"], [five_out(rule, "0")])
+        assert error_kind(at_end) == .Some(.BadValue)
+        assert error_kind(at_end.replace("1e308", "1.1e20")) == .Some(.BadValue)
+        let doc = parse(at_end.replace("1e308", "1e20"))?
+        holds_up(doc)?
+        assert std.f64.abs(doc.roads[0].borders_at(200.0)[if rule == "RHT" { 2u64 } else { 0u64 }]) == 5.0
+        // A section next to no length, and a border record far beyond it.
+        let tiny = shoulder_road(rule, ["0", "1e-101"],
+            [width_of("0", "3.5", "0", "0", "1e307"), flat.clone()],
+            ["${five_out(rule, "0")}${five_out(rule, "150")}", five_out(rule, "0")])
+        assert error_kind(tiny) == .Some(.BadValue)
+        holds_up(parse(tiny.replace("1e307", "1e20"))?)?
+    }
+}
+
+test "widths made from borders can be written, both sides" {
+    let flat = width_of("0", "3.5", "0", "0", "0")
+    let sides: [str; 2] = ["RHT", "LHT"]
+    for rule in sides {
+        // A border record past the end of its short section.
+        let five = five_out(rule, "0")
+        let past = shoulder_road(rule, ["0", "100", "100.000001"],
+            [flat.clone(), width_of("0", "3.5", "0", "0", "1e7"), flat.clone()],
+            [five.clone(), "$five${five_out(rule, "50")}", five.clone()])
+        holds_up(parse(past)?)?
+        // Only borders, the first record past the end of its section: it stays, or no width were left.
+        let late = five_out(rule, "0.0005")
+        holds_up(parse(shoulder_road(rule, ["0", "1e-101"], [late.clone(), five.clone()], [late.clone(), five.clone()]))?)?
+        // Within the section, a steep border makes a width that a file may not hold.
+        let steep = shoulder_road(rule, ["0"], ["$flat${width_of("100", "3.5", "0", "0", "0")}"], [five.replace("b=\"0\"", "b=\"1e7\"")])
+        assert error_kind(steep) == .Some(.BadValue)
+    }
+}
+
+test "hostile widths and borders are refused, or read as numbers that can be written" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let numbers: [str; 12] = ["0", "3.5", "-5", "1e7", "-1e7", "1.05e13", "-7e18", "1e20", "1e21", "1e308", "-1e308", "1e-300"]
+    let offsets: [str; 6] = ["0.0005", "0.005", "50", "150", "200", "1e7"]
+    let seconds: [str; 4] = ["1e-101", "0.000001", "100", "199.999999"]
+    let accepted: u64 = 0
+    for _ in 0..300 {
+        let records: Vec<str> = []
+        for k in 0..4 {
+            let border = k >= 2
+            let list = ""
+            let starts: Vec<str> = ["0"]
+            if rng.range_u64(0, 2) == 0 {
+                starts.push(offsets[rng.range_u64(0, 6)].clone())
+            }
+            for s in starts {
+                let usual = if border { "-5" } else { "3.5" }
+                let four: Vec<str> = [usual, "0", "0", "0"]
+                if rng.range_u64(0, 2) == 0 {
+                    four[rng.range_u64(0, 4)] = numbers[rng.range_u64(0, 12)].clone()
+                }
+                list.push(if border {
+                    "<border sOffset=\"$s\" a=\"${four[0]}\" b=\"${four[1]}\" c=\"${four[2]}\" d=\"${four[3]}\"/>"
+                } else {
+                    width_of(s, four[0], four[1], four[2], four[3])
+                })
+            }
+            records.push(list)
+        }
+        let outer = records[if rng.range_u64(0, 2) == 0 { 1u64 } else { 2u64 }].clone()
+        let text = shoulder_road("RHT", ["0", seconds[rng.range_u64(0, 4)].clone()], [records[0].clone(), records[1].clone()], [outer, records[3].clone()])
+        match try parse(text) {
+            .Ok(doc) => {
+                holds_up(doc)?
+                accepted += 1
+            },
+            .Err(_) => {},
+        }
+    }
+    assert accepted > 10
+}

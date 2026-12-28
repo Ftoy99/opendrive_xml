@@ -11,7 +11,7 @@ ASAM OpenDRIVE 1.4 to 1.7. Tried on CARLA's Town01 to Town07 and nine maps of es
 - The `type` of a road (`town`, `motorway` and so on) from each `s` on, `bridge` and `tunnel`, and the `priority` of roads in a junction.
 - `roadMark` on lanes and on the centre lane: `sOffset`, `type`, `color`, `width` (else 0.12 m, or 0.25 m for `weight="bold"`), `laneChange`, and the lines of a `<type>` or of `explicit`. The junction that a road is part of.
 - Lane types `driving`, `entry`, `exit`, `onRamp`, `offRamp`, `connectingRamp`, `mwyEntry`, `mwyExit`, `slipLane` become lanes: one per lane section.
-- Road links, lane links, junction connections with connecting roads, and those of direct junctions, whose links hold in both directions.
+- Road links, lane links, junction connections with connecting roads, and those of direct junctions, whose links hold in both directions. A link from a lane that becomes no lane of the map, such as a shoulder, to a lane that is not there is dropped and counted; from a driving or `biking` lane it turns the file down.
 - `speed` on lanes and road types, in `m/s`, `km/h` or `mph`. A lane takes the lowest limit in force in its section; with none, 13.9 m/s, counted in `default_limit_lanes`.
 - `rule` `RHT` (default) or `LHT`, the same on every road.
 - Every `signal` and `signalReference` with its codes, text, value, place, size and lanes, and every `controller`. What the lane map makes of them: see Signals.
@@ -44,7 +44,7 @@ A record of the last three with a bad number is counted, not refused. The `pitch
 - Records that start within 2 mm of a lane section's end belong to the next section, so a step there does not bend the end of the lanes before it.
 - Lanes shorter than `MIN_LANE` (1 m) are replaced by links from what comes before to what follows.
 - With `MapOptions.connected_only`, only the strongly connected part with the most lane length is kept, and `biking` lanes on a closed loop. The rest is in `cut_lanes` and `cut_metres`. Lane changes do not count as connections.
-- Drivable surface is driving lanes plus `shoulder`, `stop`, `parking`, `bidirectional`, and `biking` beside one of these. Road edges are the outline of all of it together: an edge with surface 0.1 m beyond it is removed, which opens junctions and the seams between roads or lanes side by side. Edges run with the surface on their right. Surface more than 2 m higher or lower does not count: a bridge.
+- Drivable surface is driving lanes plus `shoulder`, `stop`, `parking`, `bidirectional`, and `biking` beside one of these. Road edges are the outline of all of it together: an edge with surface 0.1 m beyond it is removed, which opens junctions and the seams between roads or lanes side by side. Edges run with the surface on their right. Surface more than 2 m higher or lower does not count: a bridge. With `MapOptions.flat` it does, for simulators in two dimensions.
 - Where surface ends it is closed off (a road end with no link, a lane that stops), unless more surface starts within `MAX_JOIN` + 0.1 m ahead.
 
 ## Signals
@@ -84,6 +84,8 @@ Refused: `singleSide` lane sections, roads with different `rule`s.
 | Roads, lanes per section, driving lanes | 1,000,000, 32, 2,000,000 |
 | Road length, coordinate, any number | 100 km, 50 km from the origin, 1e7 |
 | Lane width and lane offset | 50 m |
+| `b`, `c`, `d` of a `width` | above 1e7 only where the term stays within 1e7 up to the end of the record, never above 1e20 |
+| Widths made from borders | the same as those of a `width` |
 | Superelevation | 1 rad |
 | Road marks per lane, lines per mark | 1,000, 16; the rest are counted |
 | Turn of one arc or spiral | 100 rad |
