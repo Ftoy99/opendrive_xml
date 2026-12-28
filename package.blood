@@ -2,7 +2,7 @@
 /// road edges, signs, lights and parking places. No access to files or network. MIT license.
 Package {
     name: "opendrive_xml"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
     // Tests read the maps in tests/data/.
     test_caps: [.Fs]
