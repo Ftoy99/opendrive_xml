@@ -40,6 +40,8 @@ priv struct Grid {
     tests: u64,
     /// What `Grid.gather` found. Kept to reuse its memory.
     near: Vec<Near>,
+    /// Surface further above or below than this does not count.
+    storey: f64,
 }
 
 /// A quad that reaches beyond an outline segment, and between which metres along the segment.
@@ -126,7 +128,7 @@ priv fn Grid.gather(mut g: Grid, a: Xy, b: Xy, nx: f64, ny: f64, length: f64, re
             for quad in g.sorted[g.first[cell]..g.first[cell + 1]] {
                 let box = g.boxes[quad.to_u64()]
                 if box.x0 > zone.x1 || box.x1 < zone.x0 || box.y0 > zone.y1 || box.y1 < zone.y0
-                    || box.z0 > zone.z1 + STOREY || box.z1 < zone.z0 - STOREY {
+                    || box.z0 > zone.z1 + g.storey || box.z1 < zone.z0 - g.storey {
                     continue
                 }
                 // A quad is in many cells: look at it in the first one only.
@@ -231,8 +233,8 @@ priv fn clip(mut g: Grid, a: Xy, b: Xy, reach: [f64], mut out: Vec<Segment>) fai
     }
 }
 
-priv fn road_edges(net: Net, mut map: LaneMap) fails { Error } {
-    let g = Grid { quads: [], boxes: [], cells: Map.new(), entries: [], first: [], sorted: [], tests: 0, near: [] }
+priv fn road_edges(net: Net, flat: bool, mut map: LaneMap) fails { Error } {
+    let g = Grid { quads: [], boxes: [], cells: Map.new(), entries: [], first: [], sorted: [], tests: 0, near: [], storey: if flat { std.f64.INFINITY } else { STOREY } }
     let total: f64 = 0.0
     for s in net.strips {
         let n = s.left.len()

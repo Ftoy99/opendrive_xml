@@ -44,7 +44,7 @@ A record of the last three with a bad number is counted, not refused. The `pitch
 - Records that start within 2 mm of a lane section's end belong to the next section, so a step there does not bend the end of the lanes before it.
 - Lanes shorter than `MIN_LANE` (1 m) are replaced by links from what comes before to what follows.
 - With `MapOptions.connected_only`, only the strongly connected part with the most lane length is kept, and `biking` lanes on a closed loop. The rest is in `cut_lanes` and `cut_metres`. Lane changes do not count as connections.
-- Drivable surface is driving lanes plus `shoulder`, `stop`, `parking`, `bidirectional`, and `biking` beside one of these. Road edges are the outline of all of it together: an edge with surface 0.1 m beyond it is removed, which opens junctions and the seams between roads or lanes side by side. Edges run with the surface on their right. Surface more than 2 m higher or lower does not count: a bridge.
+- Drivable surface is driving lanes plus `shoulder`, `stop`, `parking`, `bidirectional`, and `biking` beside one of these. Road edges are the outline of all of it together: an edge with surface 0.1 m beyond it is removed, which opens junctions and the seams between roads or lanes side by side. Edges run with the surface on their right. Surface more than 2 m higher or lower does not count: a bridge. With `MapOptions.flat` it does, for simulators in two dimensions.
 - Where surface ends it is closed off (a road end with no link, a lane that stops), unless more surface starts within `MAX_JOIN` + 0.1 m ahead.
 
 ## Signals

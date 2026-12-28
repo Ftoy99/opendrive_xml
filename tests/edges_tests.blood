@@ -34,7 +34,7 @@ fn clipped_slowly(quads: Vec<[Xy; 4]>, a: Xy, b: Xy, reach: [f64]) -> Vec<Segmen
 
 test "outlines are cut open where the slow way cuts them, on random surfaces" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    let g = Grid { quads: [], boxes: [], cells: Map.new(), entries: [], first: [], sorted: [], tests: 0, near: [] }
+    let g = Grid { quads: [], boxes: [], cells: Map.new(), entries: [], first: [], sorted: [], tests: 0, near: [], storey: STOREY }
     let quads: Vec<[Xy; 4]> = []
     for _ in 0..40 {
         let middle = Xy { x: rng.range_f64(-20.0, 20.0), y: rng.range_f64(-20.0, 20.0) }

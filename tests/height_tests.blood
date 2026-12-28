@@ -67,6 +67,20 @@ test "a bridge leaves the edges of the road below, a crossing opens them" {
     }
 }
 
+test "a flat map opens the edges at a bridge too, and changes nothing else" {
+    let doc = parse("<OpenDRIVE>${deck("a", 0.0, "")}${deck("b", 0.5 * std.f64.PI, elevation(6.0, 0.0))}</OpenDRIVE>")?
+    let level = parse("<OpenDRIVE>${deck("a", 0.0, "")}${deck("b", 0.5 * std.f64.PI, "")}</OpenDRIVE>")?
+    let (parted, flat, crossing) = (doc.lane_map(.{})?, doc.lane_map(.{ flat: true })?, level.lane_map(.{})?)
+    assert flat.lanes == parted.lanes && flat.report == parted.report && flat.road_edges != parted.road_edges
+    // The outline of a crossroads, at the heights of the two roads.
+    assert flat.road_edges.len() == crossing.road_edges.len()
+    for i in 0..flat.road_edges.len() {
+        let (e, f) = (flat.road_edges[i], crossing.road_edges[i])
+        assert e.ax == f.ax && e.ay == f.ay && e.bx == f.bx && e.by == f.by && e.az == e.bz && (e.az == 0.0 || e.az == 6.0)
+    }
+    assert level.lane_map(.{ flat: true })? == crossing
+}
+
 test "impossible heights are refused" {
     let lean = "<lateralProfile><superelevation s=\"0\" a=\"1.5\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
     for bad_one in [lean, elevation(60000.0, 0.0)] {

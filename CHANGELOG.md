@@ -4,6 +4,7 @@ What changed for people who use the package, newest first. How versions work: [R
 
 ## Unreleased
 
+- **New:** `MapOptions.flat`, for simulators in two dimensions: a bridge opens the road edges below it, as a junction does.
 - CARLA 0.9.15's Town03 and Town07 are read. A link from a lane that is not for driving or bikes to a lane that does not exist is counted in `skipped` and no longer turns the file down. The `b`, `c` and `d` of a `width` may be large where the record is very short; the widths themselves are checked as before.
 - A file whose widths made from borders could not be written again is turned down by `parse`. A `border` record past the end of its lane section no longer counts.
 
