@@ -779,3 +779,94 @@ test "a step near the end of a section or road is eased over the longer side" {
         }
     }
 }
+
+/// A loop of one road, with a driving lane and a shoulder, in a lane section per entry of `starts`.
+/// `side` is 1 for right-hand traffic and -1 for left-hand traffic, which mirrors the road.
+fn undriven_loop(side: i64, starts: [str], shoulder_link: i64, shoulder_width: str) -> str {
+    let (rule, tag, curvature) = if side == 1 { ("RHT", "right", "0.025") } else { ("LHT", "left", "-0.025") }
+    let sections = ""
+    for s in starts {
+        sections.push("<laneSection s=\"$s\"><$tag>")
+        sections.push("<lane id=\"${-side}\" type=\"driving\"><link><predecessor id=\"${-side}\"/><successor id=\"${-side}\"/></link><width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane>")
+        sections.push("<lane id=\"${-2 * side}\" type=\"shoulder\"><link><predecessor id=\"${shoulder_link * side}\"/><successor id=\"${-2 * side}\"/></link>$shoulder_width</lane>")
+        sections.push("</$tag></laneSection>")
+    }
+    "<OpenDRIVE><road id=\"1\" length=\"251.32741229\" rule=\"$rule\"><link><predecessor elementType=\"road\" elementId=\"1\" contactPoint=\"end\"/><successor elementType=\"road\" elementId=\"1\" contactPoint=\"start\"/></link><planView><geometry s=\"0\" x=\"0\" y=\"0\" hdg=\"0\" length=\"251.32741229\"><arc curvature=\"$curvature\"/></geometry></planView><lanes>$sections</lanes></road></OpenDRIVE>"
+}
+
+const EVEN_WIDTH: str = "<width sOffset=\"0\" a=\"1\" b=\"0\" c=\"0\" d=\"0\"/>"
+
+/// The shoulder of the second lane section gets `width` for `EVEN_WIDTH`.
+fn in_second_section(text: str, width: str) -> str {
+    let parts: Vec<str> = []
+    for part in text.split("<laneSection") {
+        parts.push(if parts.len() == 2 { part.replace(EVEN_WIDTH, width) } else { part.clone() })
+    }
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        out.push("<laneSection${parts[i]}")
+    }
+    out
+}
+
+test "a link of a lane that is not of the map may name no lane, both sides" {
+    let sides: [i64; 2] = [1, -1]
+    for side in sides {
+        // Lane 2 is on the other side, where the road has none: at the road link and between sections.
+        let map = import(undriven_loop(side, ["0", "100"], 2, EVEN_WIDTH))?
+        assert map.lanes.len() == 2
+        assert map.report.skipped.contains(Skipped { what: "link of a non-driving lane to no lane", count: 2 })
+        let driving = undriven_loop(side, ["0", "100"], -2, EVEN_WIDTH)
+            .replace("<predecessor id=\"${-side}\"/>", "<predecessor id=\"${9 * side}\"/>")
+        assert error_kind(driving) == .Some(.Reference)
+        assert error_kind(driving.replace("type=\"driving\"", "type=\"biking\"")) == .Some(.Reference)
+    }
+}
+
+test "in a junction too, only a lane that is not of the map may be linked to none, both sides" {
+    provide { std.sys.Host } {
+        let files: [(str, i64); 2] = [("junction.xodr", 1), ("junction_lht.xodr", -1)]
+        for f in files {
+            // Every road gets a shoulder beside its driving lane.
+            let shoulder = "type=\"shoulder\"><width sOffset=\"0\" a=\"1\" b=\"0\" c=\"0\" d=\"0\"/></lane>"
+            let text = load(f.0)?.replace("</right>", "<lane id=\"-2\" $shoulder</right>").replace("</left>", "<lane id=\"2\" $shoulder</left>")
+            let link = "<laneLink from=\"${-f.1}\" to=\"${-f.1}\"/>"
+            // The shoulder is there, lane 9 is not. At either end of the link.
+            let spare = text.replace(link, "$link<laneLink from=\"${-2 * f.1}\" to=\"9\"/><laneLink from=\"9\" to=\"${-2 * f.1}\"/>")
+            assert spare != text
+            assert import(spare)?.lanes == import(text)?.lanes
+            assert error_kind(text.replace(link, "<laneLink from=\"${-f.1}\" to=\"9\"/>")) == .Some(.Reference)
+            assert error_kind(text.replace(link, "<laneLink from=\"9\" to=\"${-f.1}\"/>")) == .Some(.Reference)
+        }
+    }
+}
+
+test "large coefficients are read where the record is short, both sides" {
+    let steep = "<width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"-1.05e13\" d=\"7e18\"/>"
+    let sides: [i64; 2] = [1, -1]
+    for side in sides {
+        // A lane section of a micrometre, as in CARLA's Town03, and a width record as short.
+        let short_section = in_second_section(undriven_loop(side, ["0", "100", "100.000001"], -2, EVEN_WIDTH), steep)
+        let short_record = undriven_loop(side, ["0"], -2, "$steep<width sOffset=\"0.000001\" a=\"1\" b=\"0\" c=\"0\" d=\"0\"/>")
+        for text in [short_section, short_record] {
+            let _ = import(text)?
+            let doc = parse(text)?
+            let again = parse(doc.write()?)?
+            assert doc.roads == again.roads
+        }
+        // Over the whole road the same numbers are refused, each of them.
+        let coefficients: [str; 3] = ["b", "c", "d"]
+        for name in coefficients {
+            let long = EVEN_WIDTH.replace("$name=\"0\"", "$name=\"1.05e13\"")
+            assert error_kind(undriven_loop(side, ["0"], -2, long)) == .Some(.BadValue)
+        }
+        // Short enough to be read, but 2 km wide at its end: the value is still checked.
+        let wide = "<width sOffset=\"0\" a=\"1\" b=\"0\" c=\"2e7\" d=\"0\"/>"
+        let text = in_second_section(undriven_loop(side, ["0", "100", "100.01"], -2, EVEN_WIDTH), wide)
+        assert error_kind(text) == .Some(.Geometry)
+        // By hand one can put in what is no number; it is not written.
+        let doc = parse(undriven_loop(side, ["0"], -2, EVEN_WIDTH))?
+        doc.roads[0].sections[0].lanes[0].widths[0].c = std.f64.INFINITY
+        assert (try doc.write()).is_err()
+    }
+}

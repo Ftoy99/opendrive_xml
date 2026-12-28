@@ -2,6 +2,10 @@
 
 What changed for people who use the package, newest first. How versions work: [README](README.md#versions).
 
+## Unreleased
+
+- CARLA 0.9.15's Town03 and Town07 are read. A link from a lane that is not for driving or bikes to a lane that does not exist is counted in `skipped` and no longer turns the file down. The `b`, `c` and `d` of a `width` may be large where the record is very short; the widths themselves are checked as before.
+
 ## 0.1.0, 2026-12-28
 
 The first version, for Blood 0.0.24 and 0.0.25.

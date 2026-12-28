@@ -26,14 +26,26 @@ priv fn parsed(t: Tree, a: xml.Attribute) -> Option<f64> {
 }
 
 priv fn number(t: Tree, node: u64, name: str, road: str) -> f64 fails { Error } {
+    let x = finite(t, node, name, road)?
+    if std.f64.abs(x) > MAX_NUMBER {
+        fail too_large(name_of(t, node), name, road)
+    }
+    x
+}
+
+priv fn too_large(element: str, name: str, road: str) -> Error {
+    bad(.BadValue, road, "<$element> $name is not finite or above MAX_NUMBER")
+}
+
+priv fn finite(t: Tree, node: u64, name: str, road: str) -> f64 fails { Error } {
     let .Some(at) = find_attribute(t, node, name) else {
         fail bad(.Missing, road, "<${name_of(t, node)}> has no $name")
     }
     let .Some(x) = parsed(t, at) else {
         fail bad(.BadValue, road, "<${name_of(t, node)}> $name is not a number")
     }
-    if !std.f64.is_finite(x) || std.f64.abs(x) > MAX_NUMBER {
-        fail bad(.BadValue, road, "<${name_of(t, node)}> $name is not finite or above MAX_NUMBER")
+    if !std.f64.is_finite(x) {
+        fail too_large(name_of(t, node), name, road)
     }
     x
 }
@@ -61,6 +73,40 @@ priv fn poly(t: Tree, node: u64, s_name: str, road: str) -> Poly fails { Error }
         b: number(t, node, "b", road)?,
         c: number(t, node, "c", road)?,
         d: number(t, node, "d", road)?,
+    }
+}
+
+/// `b`, `c` and `d` of a `<width>` may be above `MAX_NUMBER`, as a very short record needs them:
+/// `check_widths` holds each against the stretch that it covers.
+priv fn width_record(t: Tree, node: u64, road: str) -> Poly fails { Error } {
+    Poly {
+        s: number(t, node, "sOffset", road)?,
+        a: number(t, node, "a", road)?,
+        b: finite(t, node, "b", road)?,
+        c: finite(t, node, "c", road)?,
+        d: finite(t, node, "d", road)?,
+    }
+}
+
+/// No term of a width adds more than `MAX_NUMBER` before its record ends, unless its coefficient is
+/// no larger than that anyway.
+priv fn check_widths(road: Road) fails { Error } {
+    for i in 0..road.sections.len() {
+        let end = if i + 1 < road.sections.len() { road.sections[i + 1].s } else { road.length }
+        let length = end - road.sections[i].s
+        for lane in road.sections[i].lanes {
+            for k in 0..lane.widths.len() {
+                let w = lane.widths[k]
+                let next = if k + 1 < lane.widths.len() { std.f64.min(lane.widths[k + 1].s, length) } else { length }
+                let d = std.f64.max(next - w.s, 0.0)
+                let terms: [(str, f64, f64); 3] = [("b", w.b, d), ("c", w.c, d * d), ("d", w.d, d * d * d)]
+                for term in terms {
+                    if std.f64.abs(term.1) > MAX_NUMBER && std.f64.abs(term.1) * term.2 > MAX_NUMBER {
+                        fail too_large("width", term.0, road.id)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -469,6 +515,7 @@ priv fn check_road(road: Road) fails { Error } {
         }
         last = s.s
     }
+    check_widths(road)?
 }
 
 priv fn road_link(t: Tree, node: u64, road: str) -> RoadLink fails { Error } {
@@ -616,7 +663,7 @@ priv fn read_lane(t: Tree, node: u64, road: str, mut borders: Vec<(i64, Vec<Poly
                 }
             }
         } else if name == "width" {
-            let p = poly(t, c, "sOffset", road)?
+            let p = width_record(t, c, road)?
             push_in_order(mut lane.widths, p, road)?
         } else if name == "speed" {
             // shortcut: a lane takes the lowest limit of its section; split lanes if that matters.

@@ -55,9 +55,15 @@ priv fn poly_out(mut out: std.bytes.Bytes, element: str, s_name: str, p: Poly, r
     out.push_str("<$element")
     number_out(mut out, s_name, p.s, road)?
     number_out(mut out, "a", p.a, road)?
-    number_out(mut out, "b", p.b, road)?
-    number_out(mut out, "c", p.c, road)?
-    number_out(mut out, "d", p.d, road)?
+    let rest: [(str, f64); 3] = [("b", p.b), ("c", p.c), ("d", p.d)]
+    for r in rest {
+        // Those of a short width may be large; `parse` holds them against its length.
+        if element == "width" && std.f64.is_finite(r.1) {
+            out.push_str(" ${r.0}=\"${r.1}\"")
+        } else {
+            number_out(mut out, r.0, r.1, road)?
+        }
+    }
     out.push_str("/>\n")
 }
 
@@ -405,7 +411,7 @@ priv fn road_out(mut out: std.bytes.Bytes, road: Road) fails { Error } {
 /// The document as the text of an `.xodr` file, OpenDRIVE 1.7. `parse` reads the same document back from
 /// it, `skipped` aside. What a `Document` does not hold is lost, whether or not `skipped` counts it: see
 /// docs/OPENDRIVE.md.
-/// Lanes that were given by `border` get widths. Fails with `.BadValue` on a number beyond `MAX_NUMBER`
+/// Lanes that were given by `border` get widths. Fails with `.BadValue` on a number beyond `MAX_NUMBER`, a width's `b`, `c` and `d` aside,
 /// and on text that
 /// XML cannot hold, with `.Reference` on a junction that is missing or there twice; other mistakes in a document made by hand show when it is parsed.
 pub fn Document.write(doc: Document) -> str fails { Error } {
