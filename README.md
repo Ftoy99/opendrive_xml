@@ -14,7 +14,7 @@ Read and write `.xodr` files, get the point, height and heading anywhere on a ro
 ## Start
 
 ```sh
-blood pkg add github:Ftoy99/opendrive_xml@v0.1.0
+blood pkg add github:Ftoy99/opendrive_xml@v0.2.0
 ```
 
 It needs Blood 0.0.24 or newer. Take [town.xodr](examples/town.xodr) or a map of your own, and put this into `main.blood` of a project named `app`:
@@ -281,6 +281,7 @@ Others we looked at: CARLA and SUMO read OpenDRIVE as part of a simulator, Commo
 
 | opendrive_xml | Tested with Blood |
 |---|---|
+| 0.2 | 0.0.24, 0.0.25 |
 | 0.1 | 0.0.24, 0.0.25 |
 
 Before its own 1.0, a new Blood may break older code. So a new Blood can need a new opendrive_xml, and opendrive_xml stays at `0.x` until then. Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
