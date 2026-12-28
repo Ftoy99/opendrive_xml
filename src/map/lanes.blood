@@ -43,6 +43,9 @@ priv struct Piece {
     bikes: bool,
     left: Option<u64>,
     right: Option<u64>,
+    /// Whether the paint lets one change to them somewhere.
+    change_left: bool,
+    change_right: bool,
 }
 
 /// One connected band of drivable lanes: its two sides, station by station.
@@ -73,7 +76,11 @@ priv fn slack(from: f64, to: f64) -> f64 {
 }
 
 /// The records in force on one stretch of a lane section.
-priv struct Records { geometry: u64, offset: Poly, height: Poly, lean: Poly, widths: Vec<Poly> }
+priv struct Records {
+    geometry: u64, offset: Poly, height: Poly, lean: Poly, widths: Vec<Poly>,
+    /// Something is above or below the straight line across. Then the crossfall counts.
+    uneven: bool, fall_left: Poly, fall_right: Poly,
+}
 
 priv fn records_at(road: Road, section: Section, from: f64) -> Records {
     let widths: Vec<Poly> = []
@@ -82,15 +89,16 @@ priv fn records_at(road: Road, section: Section, from: f64) -> Records {
     }
     Records {
         geometry: geometry_at(road, from), offset: in_force(road.offsets, from), height: in_force(road.elevations, from),
-        lean: in_force(road.superelevations, from), widths,
+        lean: in_force(road.superelevations, from), widths, uneven: is_uneven(road, section),
+        fall_left: in_force(road.crossfall_left, from), fall_right: in_force(road.crossfall_right, from),
     }
 }
 
 /// Adds to `out` the lane boundaries at road position `s`, leftmost first: one more than there are
-/// lanes.
+/// lanes. On an uneven road the middle of each lane follows.
 priv fn station(road: Road, section: Section, r: Records, s: f64, mut points: u64, mut out: Vec<Xy>) fails { Error } {
     let n = section.lanes.len()
-    points += n + 1
+    points += if r.uneven { 2 * n + 1 } else { n + 1 }
     if points > MAX_POINTS {
         fail bad(.Limit, road.id, "sampling needs more than MAX_POINTS points")
     }
@@ -125,8 +133,16 @@ priv fn station(road: Road, section: Section, r: Records, s: f64, mut points: u6
     if !(std.f64.abs(f.pose.roll) <= MAX_LEAN) {
         fail bad(.Geometry, road.id, "superelevation is above MAX_LEAN")
     }
-    for i in first..=first + n {
-        let p = Frame.at(f, out[i].y)
+    if r.uneven {
+        for i in 0..n {
+            let (inner, outer) = heights_at(section.lanes[i], s - section.s)
+            out.push(Xy { x: 0.5 * (inner + outer), y: 0.5 * (out[first + i].y + out[first + i + 1].y) })
+        }
+    }
+    for i in first..out.len() {
+        let t = out[i].y
+        let h = if r.uneven { profile(road, r.fall_left, r.fall_right, s, t) + if i > first + n { out[i].x } else { 0.0 } } else { 0.0 }
+        let p = Frame.at(f, t, h)
         if !(std.f64.abs(p.x) <= MAX_COORD && std.f64.abs(p.y) <= MAX_COORD && std.f64.abs(p.z) <= MAX_COORD) {
             fail bad(.Geometry, road.id, "coordinates beyond MAX_COORD")
         }
@@ -157,7 +173,7 @@ priv fn bent(p: Poly) -> bool {
 
 /// Whether every boundary is a straight line while these records hold.
 priv fn is_straight(road: Road, r: Records) -> bool {
-    if !(road.geometry[r.geometry].shape is .Line) || r.lean.b != 0.0 {
+    if !(road.geometry[r.geometry].shape is .Line) || r.lean.b != 0.0 || r.uneven {
         return false
     }
     if bent(r.offset) || bent(r.height) || bent(r.lean) {
@@ -171,10 +187,28 @@ priv fn is_straight(road: Road, r: Records) -> bool {
     true
 }
 
-/// Lane boundaries station by station, `wide` points each.
+/// The curvature of the arc that has every boundary on a circle round its centre while these records
+/// hold, or 0.
+priv fn rings(road: Road, r: Records) -> f64 {
+    let same = !r.uneven && r.lean.a == 0.0 && r.lean.b == 0.0 && !bent(r.lean) && !bent(r.height) && r.offset.b == 0.0 && !bent(r.offset)
+    if !same {
+        return 0.0
+    }
+    let .Arc { curvature } = road.geometry[r.geometry].shape else { return 0.0 }
+    for w in r.widths {
+        if w.b != 0.0 || bent(w) {
+            return 0.0
+        }
+    }
+    curvature
+}
+
+/// Lane boundaries station by station, `wide` points each: those of the `lanes`, and on an uneven road
+/// the middle of each.
 priv struct Stations {
     points: Vec<Xy>,
     wide: u64,
+    lanes: u64,
     count: u64,
     /// Stations at the same `s` as the one before, where some boundary makes a step.
     steps: Vec<u64>,
@@ -183,6 +217,11 @@ priv struct Stations {
 /// Boundary `i` at station `k`.
 fn Stations.at(s: Stations, k: u64, i: u64) -> Xy {
     s.points[k * s.wide + i]
+}
+
+/// The middle of lane `i` at station `k`.
+fn Stations.middle(s: Stations, k: u64, i: u64) -> Xy {
+    if s.wide > s.lanes + 1 { s.at(k, s.lanes + 1 + i) } else { mix(s.at(k, i), s.at(k, i + 1), 0.5) }
 }
 
 /// Adds where the records of a list start, `base` further on, if within the section.
@@ -210,14 +249,26 @@ priv fn sample(road: Road, section: Section, end: f64, mut points: u64) -> Stati
     add_starts(road.offsets, 0.0, section.s, end, mut marks)
     add_starts(road.elevations, 0.0, section.s, end, mut marks)
     add_starts(road.superelevations, 0.0, section.s, end, mut marks)
-    for i in 0..section.lanes.len() {
-        add_starts(section.lanes[i].widths, section.s, section.s, end, mut marks)
+    add_starts(road.crossfall_left, 0.0, section.s, end, mut marks)
+    add_starts(road.crossfall_right, 0.0, section.s, end, mut marks)
+    for i in shapes_until(road.shapes, section.s, true)..road.shapes.len() {
+        if road.shapes[i].s >= end {
+            break
+        }
+        marks.push(road.shapes[i].s)
+    }
+    for lane in section.lanes {
+        add_starts(lane.widths, section.s, section.s, end, mut marks)
+        for h in lane.heights {
+            marks.push(section.s + h.s)
+        }
     }
     marks.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let wide = section.lanes.len() + 1
+    let n = section.lanes.len()
+    let wide = if is_uneven(road, section) { 2 * n + 1 } else { n + 1 }
     let inset = slack(section.s, end)
     let lo = section.s
-    let out = Stations { points: [], wide, count: 0, steps: [] }
+    let out = Stations { points: [], wide, lanes: n, count: 0, steps: [] }
     // The ends still to reach, the nearest last, and the stations there.
     let todo: Vec<f64> = []
     let highs: Vec<Xy> = []
@@ -255,6 +306,17 @@ priv fn sample(road: Road, section: Section, end: f64, mut points: u64) -> Stati
             todo.push(mark - (mark - from) * k.to_f64() / chunks.to_f64())
         }
         let straight = is_straight(road, r)
+        let curvature = rings(road, r)
+        // The radius of the outermost circle: a chord is furthest from its arc there, in the middle.
+        let radius: f64 = 0.0
+        if curvature != 0.0 {
+            for i in 0..=n {
+                let p = probe[i]
+                let g: view Geometry = road.geometry[r.geometry]
+                let (sin, cos) = std.f64.sin_cos(g.hdg)
+                radius = std.f64.max(radius, std.f64.hypot(p.x - (g.x - sin / curvature), p.y - (g.y + cos / curvature)))
+            }
+        }
         while !todo.is_empty() {
             let hi = todo[todo.len() - 1]
             // Of the ends in `todo`, those halfway have been reached for before.
@@ -263,7 +325,10 @@ priv fn sample(road: Road, section: Section, end: f64, mut points: u64) -> Stati
             }
             let top = highs.len() - wide
             let split = false
-            if !straight && hi - lo > 0.02 {
+            if curvature != 0.0 {
+                // Not over a radian at once: after a full turn the formula starts again at 0.
+                split = hi - lo > 0.02 && (std.f64.abs(curvature) * (hi - lo) > 1.0 || radius * (1.0 - std.f64.cos(0.5 * curvature * (hi - lo))) > MAX_DEVIATION)
+            } else if !straight && hi - lo > 0.02 {
                 // The middle first: there a bend is furthest from its chord.
                 let quarters: [f64; 3] = [0.5, 0.25, 0.75]
                 for q in quarters {
@@ -349,25 +414,45 @@ priv fn shifted(p: Xy, a: Xy, b: Xy, w: f64) -> Xy {
 priv fn road_speed(road: Road, from: f64, to: f64) -> Option<f64> {
     // The last record at or before `from`.
     let lo: u64 = 0
-    let hi = road.speeds.len()
+    let hi = road.types.len()
     while hi - lo > 1 {
         let mid = (lo + hi) / 2
-        if road.speeds[mid].s <= from {
+        if road.types[mid].s <= from {
             lo = mid
         } else {
             hi = mid
         }
     }
     let best: Option<f64> = .None
-    for i in lo..road.speeds.len() {
-        if road.speeds[i].s >= to {
+    for i in lo..road.types.len() {
+        if road.types[i].s >= to {
             break
         }
-        if road.speeds[i].limit_mps is .Some(limit) {
+        if road.types[i].limit_mps is .Some(limit) {
             best = .Some(std.f64.min(best ?? limit, limit))
         }
     }
     best
+}
+
+/// Whether the paint lets one cross it somewhere along the `length` of a section, towards the higher
+/// lane id if `up`. Where the file does not say, one may not cross a line that is solid only.
+priv fn may_change(marks: Vec<RoadMark>, length: f64, up: bool) -> bool {
+    let enough = std.f64.min(1.0, 0.5 * length)
+    let from: f64 = 0.0
+    // Nothing is painted before the first.
+    let free = true
+    for m in marks {
+        if free && std.f64.min(m.s, length) - from >= enough {
+            return true
+        }
+        from = m.s
+        free = match m.change {
+            .Some(c) => c == .Both || c == (if up { LaneChange.Increase } else { LaneChange.Decrease }),
+            .None => m.kind != "solid" && m.kind != "solid solid" && m.kind != "curb" && m.kind != "grass" && m.kind != "edge",
+        }
+    }
+    free && length - from >= enough
 }
 
 priv fn add_section(road: Road, r: u64, si: u64, mut net: Net, mut skipped: Map<str, u64>) fails { Error } {
@@ -414,7 +499,7 @@ priv fn add_section(road: Road, r: u64, si: u64, mut net: Net, mut skipped: Map<
         let width: f64 = 0.0
         for k in 0..stations.count {
             let (high, low) = (Stations.at(stations, k, i), Stations.at(stations, k, i + 1))
-            let p = mix(high, low, 0.5)
+            let p = Stations.middle(stations, k, i)
             width += high.distance(low)
             if k > 0 {
                 length += p.distance(points[k - 1])
@@ -450,6 +535,8 @@ priv fn add_section(road: Road, r: u64, si: u64, mut net: Net, mut skipped: Map<
             bikes,
             left: .None,
             right: .None,
+            change_left: false,
+            change_right: false,
         })
         net.successors.push([])
     }
@@ -463,13 +550,19 @@ priv fn add_section(road: Road, r: u64, si: u64, mut net: Net, mut skipped: Map<
         if net.pieces[a].bikes != net.pieces[b].bikes {
             continue
         }
-        // `a` is the one with the larger lane id.
+        // `a` is the one with the larger lane id. The mark between them is that of the one further in.
+        let marks: view Vec<RoadMark> = section.lanes[if i < section.left { i } else { i - 1 }].marks
+        let (up, down) = (may_change(marks, end - section.s, true), may_change(marks, end - section.s, false))
         if net.pieces[a].forward {
             net.pieces[a].right = .Some(b)
+            net.pieces[a].change_right = down
             net.pieces[b].left = .Some(a)
+            net.pieces[b].change_left = up
         } else {
             net.pieces[a].left = .Some(b)
+            net.pieces[a].change_left = down
             net.pieces[b].right = .Some(a)
+            net.pieces[b].change_right = up
         }
     }
     add_strips(section, stations, mut net)

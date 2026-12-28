@@ -184,15 +184,15 @@ priv fn poly_at(p: Poly, s: f64) -> f64 {
     p.a + d * (p.b + d * (p.c + d * p.d))
 }
 
-/// The road at one `s`: the reference line there, and which way a metre to the left of it leads.
-priv struct Frame { pose: RoadPose, sin: f64, cos: f64, side: f64, back: f64, up: f64 }
+/// The road at one `s`: the reference line there, and which way a metre to the left of it leads. A metre
+/// up from the surface leads to the right by `over`, back by `behind`, and up by `rise`.
+priv struct Frame { pose: RoadPose, sin: f64, cos: f64, side: f64, back: f64, up: f64, over: f64, behind: f64, rise: f64 }
 
-fn Frame.at(f: Frame, t: f64) -> Xy {
-    Xy {
-        x: f.pose.x - f.sin * f.side * t - f.cos * f.back * t,
-        y: f.pose.y + f.cos * f.side * t - f.sin * f.back * t,
-        z: f.pose.z + f.up * t,
-    }
+/// `t` to the left and `h` up from the surface.
+fn Frame.at(f: Frame, t: f64, h: f64) -> Xy {
+    let left = f.side * t - f.over * h
+    let back = f.back * t + f.behind * h
+    Xy { x: f.pose.x - f.sin * left - f.cos * back, y: f.pose.y + f.cos * left - f.sin * back, z: f.pose.z + f.up * t + f.rise * h }
 }
 
 /// The frame at `s` on the plan view record `geometry`, with the given height and lean.
@@ -205,28 +205,137 @@ priv fn frame(road: Road, geometry: u64, height: Poly, lean: Poly, s: f64) -> Fr
     let grade = height.b + ds * (2.0 * height.c + 3.0 * ds * height.d)
     pose.pitch = std.f64.atan(grade)
     pose.roll = poly_at(lean, s)
+    let flat = 1.0 / std.f64.sqrt(1.0 + grade * grade)
     if pose.roll == 0.0 {
-        return Frame { pose, sin, cos, side: 1.0, back: 0.0, up: 0.0 }
+        return Frame { pose, sin, cos, side: 1.0, back: 0.0, up: 0.0, over: 0.0, behind: grade * flat, rise: flat }
     }
     // Turned about the road's own direction, which may lead uphill.
     let (sin_roll, cos_roll) = std.f64.sin_cos(pose.roll)
-    let flat = 1.0 / std.f64.sqrt(1.0 + grade * grade)
-    Frame { pose, sin, cos, side: cos_roll, back: sin_roll * grade * flat, up: sin_roll * flat }
+    Frame {
+        pose, sin, cos, side: cos_roll, back: sin_roll * grade * flat, up: sin_roll * flat,
+        over: sin_roll, behind: cos_roll * grade * flat, rise: cos_roll * flat,
+    }
 }
 
 priv fn frame_at(road: Road, s: f64) -> Frame {
     frame(road, geometry_at(road, s), in_force(road.elevations, s), in_force(road.superelevations, s), s)
 }
 
-/// The lane section in force at `s`.
-priv fn section_at(road: Road, s: f64) -> u64 {
-    let at: u64 = 0
-    for i in 0..road.sections.len() {
-        if road.sections[i].s <= s {
-            at = i
+/// How many shapes start before `s`, or also at it.
+priv fn shapes_until(shapes: Vec<LateralShape>, s: f64, also: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = shapes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if shapes[mid].s < s || (also && shapes[mid].s == s) {
+            lo = mid + 1
+        } else {
+            hi = mid
         }
     }
-    at
+    lo
+}
+
+/// Height at `t` of the shapes `from..to`, which are those of one `s`.
+priv fn shape_across(shapes: Vec<LateralShape>, from: u64, to: u64, t: f64) -> f64 {
+    let lo = from
+    let hi = to
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if shapes[mid].across.s <= t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    poly_at(shapes[lo].across, t)
+}
+
+/// Height of the surface over the straight line across, by `<shape>` and `<crossfall>`. `left` and
+/// `right` are the crossfall records in force.
+priv fn profile(road: Road, left: Poly, right: Poly, s: f64, t: f64) -> f64 {
+    let fall = poly_at(if t > 0.0 { left } else { right }, s)
+    let h = if fall == 0.0 { 0.0 } else { -std.f64.tan(fall) * std.f64.abs(t) }
+    let n = road.shapes.len()
+    if n == 0 {
+        return h
+    }
+    // The first holds back to the start of the road, the last on to its end.
+    let at = std.f64.max(s, road.shapes[0].s)
+    let end = shapes_until(road.shapes, at, true)
+    let start = road.shapes[end - 1].s
+    let here = shape_across(road.shapes, shapes_until(road.shapes, start, false), end, t)
+    if end == n || at == start {
+        return h + here
+    }
+    let next = road.shapes[end].s
+    let there = shape_across(road.shapes, end, shapes_until(road.shapes, next, true), t)
+    h + here + (at - start) / (next - start) * (there - here)
+}
+
+/// How far the inner and the outer border of a lane are above the road, `ds` into its section.
+priv fn heights_at(lane: RoadLane, ds: f64) -> (f64, f64) {
+    let n = lane.heights.len()
+    if n == 0 {
+        return (0.0, 0.0)
+    }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lane.heights[mid].s <= ds { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n {
+        return (lane.heights[n - 1].inner, lane.heights[n - 1].outer)
+    }
+    // Before the first it rises from the road.
+    let a = if lo == 0 { LaneHeight { s: 0.0, inner: 0.0, outer: 0.0 } } else { lane.heights[lo - 1] }
+    let b = lane.heights[lo]
+    let share = std.f64.clamp((ds - a.s) / (b.s - a.s), 0.0, 1.0)
+    (a.inner + share * (b.inner - a.inner), a.outer + share * (b.outer - a.outer))
+}
+
+/// Whether anything in this section is above or below the straight line across.
+priv fn is_uneven(road: Road, section: Section) -> bool {
+    if !road.shapes.is_empty() || !road.crossfall_left.is_empty() || !road.crossfall_right.is_empty() {
+        return true
+    }
+    for lane in section.lanes {
+        if !lane.heights.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Height of the surface over the straight line across, with that of the lane there. On a border the lane
+/// further in counts, on the centre line none.
+priv fn surface(road: Road, s: f64, t: f64) -> f64 {
+    let section: view Section = road.sections[section_at(road, s)]
+    if !is_uneven(road, section) {
+        return 0.0
+    }
+    let h = profile(road, in_force(road.crossfall_left, s), in_force(road.crossfall_right, s), s, t)
+    let borders = Road.borders_at(road, s)
+    for i in 0..section.lanes.len() {
+        let (inner, outer) = if i < section.left { (borders[i + 1], borders[i]) } else { (borders[i], borders[i + 1]) }
+        if (i < section.left && t > inner && t <= outer) || (i >= section.left && t < inner && t >= outer) {
+            let (low, high) = heights_at(section.lanes[i], s - section.s)
+            return h + low + (t - inner) / (outer - inner) * (high - low)
+        }
+    }
+    h
+}
+
+/// The lane section in force at `s`.
+priv fn section_at(road: Road, s: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = road.sections.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if road.sections[mid].s <= s { lo = mid } else { hi = mid }
+    }
+    lo
 }
 
 /// Width of lane `i` at `s`, never negative.
@@ -250,11 +359,13 @@ priv fn sides_of(road: Road, section: Section, i: u64, s: f64) -> (f64, f64) {
     (edge, edge)
 }
 
-/// The point `t` metres to the left of the reference line at `s`, along the road's surface, and how
-/// the road lies there. `s` is clamped to the road. `<shape>` records are not used.
+/// The point of the road's surface `t` metres to the left of the reference line at `s`, and how the road
+/// lies there. `s` is clamped to the road. The height has the shape of the surface and that of raised
+/// lanes in it, pitch and roll do not.
 pub fn Road.pose_at(road: Road, s: f64, t: f64) -> RoadPose {
-    let f = frame_at(road, std.f64.clamp(s, 0.0, road.length))
-    let p = Frame.at(f, t)
+    let at = std.f64.clamp(s, 0.0, road.length)
+    let f = frame_at(road, at)
+    let p = Frame.at(f, t, surface(road, at, t))
     let pose = f.pose
     pose.x = p.x
     pose.y = p.y

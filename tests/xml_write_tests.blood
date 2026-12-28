@@ -3,15 +3,15 @@ namespace opendrive_xml
 /// Whether both hold the same, `skipped` aside.
 fn same_document(a: Document, b: Document) -> bool {
     a.roads == b.roads && a.junctions == b.junctions && a.connections == b.connections && a.controllers == b.controllers
-        && a.sequences == b.sequences
+        && a.sequences == b.sequences && a.priorities == b.priorities && a.header == b.header
 }
 
 test "what is written reads back as the same document and map" (seed: u64) {
     provide { std.sys.Host } {
         let rng = std.rand.seeded(seed)
         let accepted: u64 = 0
-        for name in ["circuit", "circuit_lht", "junction", "junction_lht", "lights", "lights_lht", "sections", "sections_lht", "twolane", "twolane_lht"] {
-            let plain = load("$name.xodr")?
+        for name in ["circuit", "circuit_lht", "junction", "junction_lht", "lights", "lights_lht", "sections", "sections_lht", "twolane", "twolane_lht", "hills", "full"] {
+            let plain = if name == "full" { full_file() } else { load("$name.xodr")? }
             for changes in 0u64..3 {
                 let .Ok(doc) = try parse(mutate(plain, mut rng, changes)) else { continue }
                 let again = parse(doc.write()?)?
@@ -52,19 +52,79 @@ test "all that a document holds is written" {
     }
 }
 
-test "a changed signal or object is written as what it is now" {
-    let object = "<objects><object type=\"Building\" s=\"5\" t=\"9\" length=\"5\" width=\"3\"/></objects>"
-    let signal = "<signal id=\"1\" type=\"R1-1\" s=\"5\" t=\"1\" orientation=\"+\"/>"
-    let doc = parse(one_road("$object<signals>$signal</signals>", ""))?
-    assert doc.write()?.contains("type=\"R1-1\"") && doc.write()?.contains("type=\"Building\"")
-    let meanings: [Meaning; 5] = [.Light, .Sign { sign: .Yield }, .Sign { sign: .Priority }, .Sign { sign: .Stop }, .Limit { max_mps: 10.0 }]
-    for meaning in meanings {
-        doc.roads[0].signals[0].meaning = .Some(meaning)
-        doc.roads[0].objects[0].building = !doc.roads[0].objects[0].building
-        let road = parse(doc.write()?)?.roads[0].clone()
-        assert road.signals.len() == 1 && road.signals[0].meaning == .Some(meaning)
-        assert road.objects[0].building == doc.roads[0].objects[0].building
+/// A road with one of everything that OpenDRIVE has for signals, objects, surfaces and headers.
+fn full_file() -> str {
+    let head = "<header name=\"a &lt; b\" revMajor=\"1\" revMinor=\"7\"><geoReference> <![CDATA[+proj=tmerc +lat_0=1 ]]>&amp;x </geoReference><offset x=\"500\" y=\"-2\" z=\"3\" hdg=\"0.5\"/></header>"
+    let sides = "<type s=\"0\" type=\"motorway\"/><type s=\"5\" type=\"town\"><speed max=\"10\"/></type><lateralProfile><crossfall side=\"left\" s=\"0\" a=\"0.02\" b=\"0\" c=\"0\" d=\"0\"/><crossfall s=\"4\" a=\"0.03\" b=\"0\" c=\"0\" d=\"0\"/><shape s=\"5\" t=\"0\" a=\"0.1\" b=\"0\" c=\"0\" d=\"0\"/><shape s=\"5\" t=\"-4\" a=\"0.2\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
+    let objects = "<objects><object id=\"t1\" type=\"tree\" subtype=\"oak\" name=\"n\" s=\"5\" t=\"9\" zOffset=\"0.5\" hdg=\"1\" pitch=\"0.1\" roll=\"0.2\" height=\"7\" radius=\"2\" orientation=\"-\"/><object id=\"b\" type=\"barrier\" s=\"1\" t=\"4\" length=\"1\" width=\"0.3\"><repeat s=\"1\" length=\"8\" distance=\"0\" tStart=\"4\" tEnd=\"5\" heightStart=\"1\" lengthStart=\"1\" lengthEnd=\"2\" radiusStart=\"0.25\" radiusEnd=\"0.5\"/><outlines><outline outer=\"true\" closed=\"false\"><cornerRoad s=\"1\" t=\"2\" dz=\"3\" height=\"4\"/><cornerLocal u=\"1\" v=\"2\" z=\"3\" height=\"4\"/></outline><outline><cornerLocal u=\"x\" v=\"2\"/></outline></outlines><material surface=\"wood\"/></object><object id=\"far\" type=\"pole\" s=\"50\" t=\"0\"/><bridge id=\"1\" name=\"B\" type=\"steel\" s=\"2\" length=\"3\"/><tunnel id=\"2\" type=\"standard\" s=\"6\" length=\"3\"/><objectReference id=\"t1\" s=\"3\" t=\"0\"/></objects>"
+    let signals = "<signals><signal id=\"1\" type=\"101\" subtype=\"11\" country=\"DE\" name=\"Danger\" text=\"mind\" dynamic=\"no\" value=\"3\" unit=\"m\" s=\"5\" t=\"1\" zOffset=\"2\" hOffset=\"0.1\" pitch=\"0.2\" roll=\"0.3\" width=\"0.6\" height=\"0.7\" orientation=\"+\"><validity fromLane=\"-1\" toLane=\"-1\"/><dependency id=\"9\"/></signal><signalReference id=\"1\" s=\"6\" t=\"2\" orientation=\"-\"/></signals>"
+    let lane = "<height sOffset=\"3\" inner=\"0.1\" outer=\"0.2\"/><height sOffset=\"0\" inner=\"0\" outer=\"0.1\"/><roadMark sOffset=\"0\" type=\"custom\" laneChange=\"increase\"><explicit><line length=\"2\" tOffset=\"0.1\" sOffset=\"1\" width=\"0.3\"/></explicit></roadMark>"
+    let junction = "<junction id=\"j\"><priority high=\"7\" low=\"8\"/><priority high=\"7\"/></junction>"
+    one_road("$sides$objects$signals", lane).replace("<OpenDRIVE>", "<OpenDRIVE>$head").replace("</OpenDRIVE>", "$junction</OpenDRIVE>")
+}
+
+test "headers, surfaces, signals, objects and priorities are read whole and written" {
+    let doc = parse(full_file())?
+    assert doc.header == Header { name: "a < b", geo_reference: "+proj=tmerc +lat_0=1 &x", offset: .Some(MapOffset { x: 500.0, y: -2.0, z: 3.0, heading: 0.5 }) }
+    let road = doc.roads[0].clone()
+    assert road.types == [RoadType { s: 0.0, kind: "motorway", limit_mps: .None }, RoadType { s: 5.0, kind: "town", limit_mps: .Some(10.0) }]
+    assert road.crossfall_left.len() == 2 && road.crossfall_right.len() == 1
+    // In order of `t`.
+    assert road.shapes.len() == 2 && road.shapes[0].across.s == -4.0 && road.shapes[1].across.a == 0.1
+    let lane = road.sections[0].lanes[0].clone()
+    assert lane.heights == [LaneHeight { s: 0.0, inner: 0.0, outer: 0.1 }, LaneHeight { s: 3.0, inner: 0.1, outer: 0.2 }]
+    assert lane.marks[0].change == .Some(.Increase) && lane.marks[0].lines.is_empty()
+    assert lane.marks[0].explicit == [MarkLine { length: 2.0, space: 0.0, t: 0.1, s: 1.0, width: 0.3 }]
+    assert road.signals == [
+        RoadSignal {
+            id: "1", reference: false, kind: "101", subtype: "11", country: "DE", name: "Danger", text: "mind", dynamic: .Some(false), value: .Some(3.0),
+            unit: "m", s: 5.0, t: 1.0, z_offset: 2.0, heading: 0.1, pitch: 0.2, roll: 0.3, width: 0.6, height: 0.7, along: true, against: false, lanes: [(-1, -1)],
+        },
+        RoadSignal {
+            id: "1", reference: true, kind: "", subtype: "", country: "", name: "", text: "", dynamic: .None, value: .None,
+            unit: "", s: 6.0, t: 2.0, z_offset: 0.0, heading: 0.0, pitch: 0.0, roll: 0.0, width: 0.0, height: 0.0, along: false, against: true, lanes: [],
+        },
+    ]
+    assert road.objects == [
+        RoadObject {
+            id: "t1", kind: "tree", subtype: "oak", name: "n", s: 5.0, t: 9.0, z_offset: 0.5, heading: 1.0, pitch: 0.1, roll: 0.2,
+            length: 0.0, width: 0.0, height: 7.0, radius: 2.0, along: false, against: true, outlines: [], repeats: [],
+        },
+        RoadObject {
+            id: "b", kind: "barrier", subtype: "", name: "", s: 1.0, t: 4.0, z_offset: 0.0, heading: 0.0, pitch: 0.0, roll: 0.0,
+            length: 1.0, width: 0.3, height: 0.0, radius: 0.0, along: true, against: true,
+            outlines: [Outline { outer: .Some(true), closed: .Some(false), corners: [Corner { u: 1.0, v: 2.0, on_road: true, z: 3.0, height: 4.0 }, Corner { u: 1.0, v: 2.0, on_road: false, z: 3.0, height: 4.0 }] }],
+            repeats: [ObjectRepeat { s: 1.0, length: 8.0, distance: 0.0, t: .Some((4.0, 5.0)), z_offset: .None, width: .None, height: .Some((1.0, 1.0)), object_length: .Some((1.0, 2.0)), radius: .Some((0.25, 0.5)) }],
+        },
+    ]
+    assert road.structures == [
+        Structure { tunnel: false, id: "1", name: "B", kind: "steel", s: 2.0, length: 3.0 },
+        Structure { tunnel: true, id: "2", name: "", kind: "standard", s: 6.0, length: 3.0 },
+    ]
+    assert doc.priorities == [Priority { junction: "j", high: "7", low: "8" }]
+    // What is wrong with the file, or not in a document.
+    for what in ["object:pole", "object:outline", "object:material", "objectReference", "signal:dependency", "priority"] {
+        assert doc.skipped.lookup(what) == .Some(1)
     }
+    assert doc.skipped.len() == 6
+    let again = parse(doc.write()?)?
+    assert same_document(doc, again) && again.skipped.is_empty()
+    doc.priorities.push(Priority { junction: "k", high: "7", low: "8" })
+    assert (try doc.write()).is_err()
+}
+
+test "what a signal means follows from what it is, also after a change" {
+    let doc = parse(one_road("<signals><signal id=\"1\" type=\"R1-1\" s=\"5\" t=\"1\" orientation=\"+\"/></signals>", ""))?
+    let kinds: [(str, Option<Meaning>); 5] = [
+        ("R1-1", .Some(.Sign { sign: .Stop })), ("205", .Some(.Sign { sign: .Yield })), ("1000001", .Some(.Light)), ("274", .None), ("101", .None),
+    ]
+    for k in kinds {
+        doc.roads[0].signals[0].kind = k.0.clone()
+        assert parse(doc.write()?)?.roads[0].signals[0].meaning() == k.1
+    }
+    doc.roads[0].signals[0].kind = "R2-1"
+    doc.roads[0].signals[0].value = .Some(100.0)
+    assert parse(doc.write()?)?.roads[0].signals[0].meaning() == .Some(.Limit { max_mps: 100.0 * 0.44704 })
 }
 
 test "junction ids are there once" {

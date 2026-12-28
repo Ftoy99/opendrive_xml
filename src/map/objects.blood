@@ -48,9 +48,23 @@ priv fn place_objects(doc: Document, mut map: LaneMap, mut skipped: Map<str, u64
     for road in doc.roads {
         let spaces = false
         for o in road.objects {
-            if o.building {
+            let kind = o.kind.lower()
+            let what = if kind.is_empty() { "object" } else { "object:${o.kind}" }
+            if kind == "crosswalk" {
+                // Done by `place_signals`.
+                continue
+            }
+            if kind != "building" && kind != "parkingspace" {
+                count(mut skipped, what)
+                continue
+            }
+            // shortcut: only the first of a row; place the others if a map has rows of buildings.
+            if !o.repeats.is_empty() {
+                count(mut skipped, "object:repeat")
+            }
+            if kind == "building" {
                 if !add_building(road, o, mut map) {
-                    count(mut skipped, o.what)
+                    count(mut skipped, what)
                 }
                 continue
             }
@@ -61,7 +75,7 @@ priv fn place_objects(doc: Document, mut map: LaneMap, mut skipped: Map<str, u64
             let reach = 0.5 * (std.f64.abs(sin) * CAR_LENGTH + std.f64.abs(cos) * CAR_WIDTH)
             if std.f64.max(o.length, o.width) < CAR_LENGTH || std.f64.min(o.length, o.width) < CAR_WIDTH
                 || on_lane(road, o.s, o.t - reach, o.t + reach) {
-                count(mut skipped, o.what)
+                count(mut skipped, what)
                 continue
             }
             let p = Road.pose_at(road, o.s, o.t)
@@ -96,12 +110,16 @@ priv fn place_objects(doc: Document, mut map: LaneMap, mut skipped: Map<str, u64
     }
 }
 
-/// Walls round a building, all as high as the road beside it. False if the map has too many already.
+/// Walls round a building, all as high as the road beside it. False if it has neither an outline nor a
+/// size, or the map has too many already.
 priv fn add_building(road: Road, o: RoadObject, mut map: LaneMap) -> bool {
     let middle = Road.pose_at(road, o.s, o.t)
     let (sin, cos) = std.f64.sin_cos(middle.heading + o.heading)
-    let corners = o.outline.clone()
+    let corners = if o.outlines.is_empty() { [] } else { o.outlines[0].corners.clone() }
     if corners.len() < 3 {
+        if !(o.length > 0.0 && o.width > 0.0) {
+            return false
+        }
         let (u, v) = (0.5 * o.length, 0.5 * o.width)
         corners = [
             Corner { u, v, on_road: false }, Corner { u: -u, v, on_road: false },

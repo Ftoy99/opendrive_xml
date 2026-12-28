@@ -118,12 +118,18 @@ pub fn Document.road_index(doc: Document) -> RoadIndex fails { Error } {
     index
 }
 
-/// How the point is seen from `s`: metres along the road to it, and `t`.
+/// How the point is seen from `s`: metres along the road to it, `t`, and how far the reference line is.
+/// shortcut: what rises from the surface also shifts sideways where the road leans or climbs, a kerb of
+/// 12 cm on a slope of 10% by 1 cm; that is left out here. Repeat with the point shifted if it matters.
 priv fn seen(road: Road, geometry: u64, s: f64, x: f64, y: f64) -> (f64, f64, f64) {
     let f = frame(road, geometry, in_force(road.elevations, s), in_force(road.superelevations, s), s)
     let (dx, dy) = (x - f.pose.x, y - f.pose.y)
-    let t = (f.cos * dy - f.sin * dx) / f.side
-    (f.cos * dx + f.sin * dy + f.back * t, t, std.f64.hypot(dx, dy))
+    let beside = f.cos * dy - f.sin * dx
+    let t = beside / f.side
+    // Where the road climbs and leans, "to the left" also leads back. Measured that way, the nearest `s` is
+    // the one from which the point lies straight to the left.
+    let along = f.cos * dx + f.sin * dy + f.back * t
+    (along, t, std.f64.hypot(along, beside))
 }
 
 /// The nearest `s` on one chord: how far the reference line is, `s`, `t`, and the metres along the road
@@ -245,7 +251,7 @@ priv fn place_of(road: Road, r: u64, s: f64, t: f64, along: f64) -> RoadPlace {
         }
     }
     RoadPlace {
-        road: r, section, lane, s, t, z: Frame.at(frame_at(road, s), t).z,
+        road: r, section, lane, s, t, z: Frame.at(frame_at(road, s), t, surface(road, s, t)).z,
         distance: if std.f64.abs(along) < 0.001 { beside } else { std.f64.hypot(beside, along) },
     }
 }

@@ -21,10 +21,12 @@ pub const MAX_NUMBER: f64 = 10000000.0
 pub const MAX_TURN: f64 = 100.0
 /// Largest step between the end of one plan view record and the start of the next, in metres.
 pub const MAX_PLAN_JUMP: f64 = 1.0
-/// Signals and crosswalks of one road that are read; the rest are counted.
+/// Signals of one road that are read; the rest are counted.
 pub const MAX_ROAD_SIGNALS: u64 = 1000
-/// Parking spaces and buildings of one road that are read; the rest are counted.
-pub const MAX_ROAD_OBJECTS: u64 = 1000
+/// Objects of one road that are read; the rest are counted.
+pub const MAX_ROAD_OBJECTS: u64 = 100000
+/// Crosswalks of one road that `Document.lane_map` uses; the rest are counted.
+pub const MAX_ROAD_CROSSWALKS: u64 = 1000
 /// Road marks of one lane, and lines of one mark; the rest are counted.
 pub const MAX_LANE_MARKS: u64 = 1000
 pub const MAX_MARK_LINES: u64 = 16
@@ -104,6 +106,11 @@ pub struct MarkLine {
     pub width: f64
 }
 
+/// Where a road mark lets one change lanes: `Increase` is towards the higher lane id, so to the left
+/// along `s`.
+@derive(Copy, Eq, Show)
+pub enum LaneChange { Both, Increase, Decrease, None }
+
 /// What is painted on the outer border of a lane, from `s` to the next mark.
 @derive(Eq, Show)
 pub struct RoadMark {
@@ -113,9 +120,18 @@ pub struct RoadMark {
     pub kind: str
     pub color: str
     pub width: f64
+    /// None where the file does not say.
+    pub change: Option<LaneChange>
     /// Empty where the file has nothing more precise than `kind`.
     pub lines: Vec<MarkLine>
+    /// Lines painted once each, not again and again. Their `space` is 0.
+    pub explicit: Vec<MarkLine>
 }
+
+/// How far the inner and the outer border of a lane are above the road, such as behind a kerb. It
+/// changes evenly from one to the next.
+@derive(Copy, Eq, Show)
+pub struct LaneHeight { pub s: f64, pub inner: f64, pub outer: f64 }
 
 /// One lane of one lane section.
 @derive(Eq, Show)
@@ -130,6 +146,8 @@ pub struct RoadLane {
     pub predecessors: Vec<i64>
     pub successors: Vec<i64>
     pub marks: Vec<RoadMark>
+    /// `s` counts from the start of the lane section.
+    pub heights: Vec<LaneHeight>
 }
 
 /// Lanes from the leftmost to the rightmost, the centre lane left out. The first `left` of them
@@ -143,9 +161,15 @@ pub struct Section {
     pub center_marks: Vec<RoadMark>
 }
 
-/// The speed limit of a road from `s` on, none where the file says there is none.
+/// What kind of road it is from `s` on, such as `town` or `motorway`, and its speed limit, none where
+/// the file gives none.
+@derive(Eq, Show)
+pub struct RoadType { pub s: f64, pub kind: str, pub limit_mps: Option<f64> }
+
+/// The road's surface across, at one `s`: its height above the straight line across, from one `t` to
+/// that of the next. `across.s` is that `t`. Between two `s` the height changes evenly.
 @derive(Copy, Eq, Show)
-pub struct SpeedFrom { pub s: f64, pub limit_mps: Option<f64> }
+pub struct LateralShape { pub s: f64, pub across: Poly }
 
 /// In ascending order of strictness.
 @derive(Copy, Eq, Show)
@@ -159,40 +183,111 @@ pub enum Meaning {
     Limit { max_mps: f64 },
 }
 
-/// A `<signal>` this package knows, or a `<signalReference>`, which has no meaning of its own.
+/// A `<signal>`, or a `<signalReference>` to one on another road. Texts are empty and sizes 0 where the
+/// file does not say.
 @derive(Eq, Show)
 pub struct RoadSignal {
     pub id: str
-    pub meaning: Option<Meaning>
+    /// It repeats the signal of the same id and has nothing but its place, side and lanes.
+    pub reference: bool
+    /// The `type`, such as `1000001` or `206`. `RoadSignal.meaning` knows some.
+    pub kind: str
+    pub subtype: str
+    pub country: str
+    pub name: str
+    pub text: str
+    pub dynamic: Option<bool>
+    pub value: Option<f64>
+    pub unit: str
     pub s: f64
     pub t: f64
+    /// Of its lower edge above the road.
+    pub z_offset: f64
+    /// Relative to the way it faces.
+    pub heading: f64
+    pub pitch: f64
+    pub roll: f64
+    pub width: f64
+    pub height: f64
     /// Whether it is for traffic along `s`, and against it.
     pub along: bool
     pub against: bool
     /// Lane ids, both ends included. Empty: all.
     pub lanes: Vec<(i64, i64)>
-    /// What it is counted as when it cannot be used, such as `signal:206`.
-    pub what: str
 }
 
-/// A corner of an outline: along the road and to its left, or from the object's own middle.
+/// A corner of an outline: `u` along the road and `v` to its left, or from the object's own middle.
 @derive(Copy, Eq, Show)
-pub struct Corner { pub u: f64, pub v: f64, pub on_road: bool }
+pub struct Corner {
+    pub u: f64
+    pub v: f64
+    pub on_road: bool
+    /// Above the road, or above the object's middle.
+    pub z: f64 = 0.0
+    /// Of the object there.
+    pub height: f64 = 0.0
+}
 
-/// An `<object>` that is a building or a parking space.
+@derive(Eq, Show)
+pub struct Outline {
+    pub corners: Vec<Corner>
+    pub outer: Option<bool>
+    pub closed: Option<bool>
+}
+
+/// More of the same object along the road, from `s` on: one every `distance`, or without a gap if that
+/// is 0. The pairs are values at the start and at the end, none where they are those of the object.
+@derive(Eq, Show)
+pub struct ObjectRepeat {
+    pub s: f64
+    pub length: f64
+    pub distance: f64
+    pub t: Option<(f64, f64)>
+    pub z_offset: Option<(f64, f64)>
+    pub width: Option<(f64, f64)>
+    pub height: Option<(f64, f64)>
+    /// The `length` and the `radius` of the object.
+    pub object_length: Option<(f64, f64)>
+    pub radius: Option<(f64, f64)>
+}
+
+/// An `<object>`: a tree, a pole, a barrier, a building, a crosswalk and so on. Texts are empty and
+/// numbers 0 where the file does not say.
 @derive(Eq, Show)
 pub struct RoadObject {
-    pub building: bool
+    pub id: str
+    /// The `type`, such as `tree` or `parkingSpace`.
+    pub kind: str
+    pub subtype: str
+    pub name: str
     pub s: f64
     pub t: f64
+    pub z_offset: f64
     /// Relative to the road.
     pub heading: f64
-    /// 0 where the file does not say.
+    pub pitch: f64
+    pub roll: f64
     pub length: f64
     pub width: f64
-    pub outline: Vec<Corner>
-    /// What it is counted as when it cannot be used, such as `object:building`.
-    pub what: str
+    pub height: f64
+    /// For round ones, instead of `length` and `width`.
+    pub radius: f64
+    /// Whether it is for traffic along `s`, and against it.
+    pub along: bool
+    pub against: bool
+    pub outlines: Vec<Outline>
+    pub repeats: Vec<ObjectRepeat>
+}
+
+/// A `<bridge>` or `<tunnel>` over a stretch of a road.
+@derive(Eq, Show)
+pub struct Structure {
+    pub tunnel: bool
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub s: f64
+    pub length: f64
 }
 
 @derive(Eq)
@@ -204,7 +299,7 @@ pub struct Road {
     pub left_hand: bool
     pub predecessor: Option<RoadLink>
     pub successor: Option<RoadLink>
-    pub speeds: Vec<SpeedFrom>
+    pub types: Vec<RoadType>
     pub geometry: Vec<Geometry>
     /// Where the centre lane is, to the left of the reference line.
     pub offsets: Vec<Poly>
@@ -212,11 +307,16 @@ pub struct Road {
     pub elevations: Vec<Poly>
     /// How far the road leans, in radians. Positive: its left side is higher.
     pub superelevations: Vec<Poly>
+    /// The slope of the surface down and away from the reference line, in radians, on its left side and
+    /// on its right.
+    pub crossfall_left: Vec<Poly>
+    pub crossfall_right: Vec<Poly>
+    /// In order of `s`, then of `t`.
+    pub shapes: Vec<LateralShape>
     pub sections: Vec<Section>
     pub signals: Vec<RoadSignal>
-    /// The `s` of each.
-    pub crosswalks: Vec<f64>
     pub objects: Vec<RoadObject>
+    pub structures: Vec<Structure>
 }
 
 /// Lights that switch together. Those of one junction take turns in order of `sequence`.
@@ -236,9 +336,27 @@ pub struct Connection {
     pub links: Vec<(i64, i64)>
 }
 
+/// Which of two roads of a junction has right of way.
+@derive(Eq, Show)
+pub struct Priority { pub junction: str, pub high: str, pub low: str }
+
+/// From the coordinates of the file to those of its projection: turn by `heading`, then add the rest.
+@derive(Copy, Eq, Show)
+pub struct MapOffset { pub x: f64, pub y: f64, pub z: f64, pub heading: f64 }
+
+/// Where on the globe the map is. Nothing else in this package uses it.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str = ""
+    /// The projection, as a PROJ string. Empty where the file has none.
+    pub geo_reference: str = ""
+    pub offset: Option<MapOffset> = .None
+}
+
 /// A whole file in memory, in file order, with every value checked. `lane_map` relies on those
 /// checks: if you change a document, keep its records in order and its lane ids without gaps.
 pub struct Document {
+    pub header: Header = Header {}
     pub roads: Vec<Road>
     /// The ids.
     pub junctions: Vec<str>
@@ -246,6 +364,7 @@ pub struct Document {
     pub controllers: Vec<Controller>
     /// Sequence numbers that junctions give to controllers: the junction, the controller, the number.
     pub sequences: Vec<(str, str, f64)>
+    pub priorities: Vec<Priority> = []
     /// Everything in the file that was not read, counted by kind.
     pub skipped: Map<str, u64>
 }

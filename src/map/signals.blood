@@ -22,12 +22,22 @@ priv fn meanings(doc: Document) -> Map<str, Meaning> {
     let out: Map<str, Meaning> = Map.new()
     for road in doc.roads {
         for g in road.signals {
-            if g.meaning is .Some(meaning) {
+            if RoadSignal.meaning(g) is .Some(meaning) {
                 out.insert(g.id.clone(), meaning)
             }
         }
     }
     out
+}
+
+/// What the signal means, or the one it refers to.
+priv fn meaning_in(g: RoadSignal, known: Map<str, Meaning>) -> Option<Meaning> {
+    if g.reference { known.lookup(g.id) } else { RoadSignal.meaning(g) }
+}
+
+/// What a signal is counted as when it is not used.
+priv fn signal_name(g: RoadSignal) -> str {
+    if g.reference { "signalReference" } else if g.kind.is_empty() { "signal" } else { "signal:${g.kind}" }
 }
 
 /// Speed limit signs, for lanes to which the file gives no limit otherwise: from the sign to the
@@ -40,7 +50,7 @@ priv fn speed_signs(doc: Document, mut net: Net, mut skipped: Map<str, u64>) {
     for road in doc.roads {
         let list: Vec<Option<f64>> = []
         for g in road.signals {
-            list.push(match g.meaning ?? (known.lookup(g.id) ?? Meaning.Light) {
+            list.push(match meaning_in(g, known) ?? Meaning.Light {
                 .Limit { max_mps } => .Some(max_mps),
                 _ => .None,
             })
@@ -77,7 +87,7 @@ priv fn speed_signs(doc: Document, mut net: Net, mut skipped: Map<str, u64>) {
     for r in 0..doc.roads.len() {
         for i in 0..used[r].len() {
             if limits[r][i].is_some() && !used[r][i] {
-                count(mut skipped, doc.roads[r].signals[i].what)
+                count(mut skipped, signal_name(doc.roads[r].signals[i]))
             }
         }
     }
@@ -187,8 +197,8 @@ priv fn place_signals(doc: Document, net: Net, successors: Vec<Vec<u64>>, new_in
     for r in 0..doc.roads.len() {
         let road: view Road = doc.roads[r]
         for g in road.signals {
-            let .Some(meaning) = (if g.meaning.is_some() { g.meaning } else { known.lookup(g.id) }) else {
-                count(mut skipped, g.what)
+            let .Some(meaning) = meaning_in(g, known) else {
+                count(mut skipped, signal_name(g))
                 continue
             }
             if meaning is .Limit { .. } {
@@ -245,7 +255,7 @@ priv fn place_signals(doc: Document, net: Net, successors: Vec<Vec<u64>>, new_in
                     } else if !places.is_empty() {
                         marks.push(Mark { kind: .SignalCrossing, at: places })
                     } else {
-                        count(mut skipped, g.what)
+                        count(mut skipped, signal_name(g))
                     }
                 }
                 .Sign { sign } => {
@@ -257,13 +267,23 @@ priv fn place_signals(doc: Document, net: Net, successors: Vec<Vec<u64>>, new_in
                         }
                     }
                     if approaches.is_empty() {
-                        count(mut skipped, g.what)
+                        count(mut skipped, signal_name(g))
                     }
                 }
                 .Limit { .. } => {}
             }
         }
-        for s in road.crosswalks {
+        let crosswalks: u64 = 0
+        for o in road.objects {
+            if o.kind.lower() != "crosswalk" {
+                continue
+            }
+            crosswalks += 1
+            if crosswalks > MAX_ROAD_CROSSWALKS {
+                count(mut skipped, "object:crosswalk")
+                continue
+            }
+            let s = o.s
             let si = section_at(road, s)
             let pose = frame_at(road, s).pose
             let place: Option<LanePosition> = .None

@@ -27,8 +27,8 @@ int main(int argc, char** argv)
     if (argc < 3 || !file.load_file(argv[2]))
         return 1;
     odr::OpenDriveMap map;
-    // With superelevation, without the heights of single lanes.
-    for (const auto& e : map.load(file, true, true, false).errors)
+    // With objects, the shape of the surface and the heights of single lanes.
+    for (const auto& e : map.load(file, true, true, true).errors)
         std::fprintf(stderr, "%s\n", e.description.c_str());
     if (std::string(argv[1]) == "read")
         return 0;
@@ -108,20 +108,47 @@ int main(int argc, char** argv)
         {
             if (lane_id == 0)
                 continue;
-            const auto a = lane.get_border_pt(s, false), b = lane.get_border_pt(s, true);
-            std::printf("C\t%s\t%s\t%d\t%.12g\t%.12g\t%.12g\n", f[1].c_str(), f[2].c_str(), lane_id, 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]),
-                        0.5 * (a[2] + b[2]));
+            const auto c = lane.get_centerline_pt(s);
+            std::printf("C\t%s\t%s\t%d\t%.12g\t%.12g\t%.12g\n", f[1].c_str(), f[2].c_str(), lane_id, c[0], c[1], c[2]);
         }
     }
     using Mark = odr::RoadMark::Type;
     const std::map<Mark, const char*> kinds{{Mark::None, "none"}, {Mark::Solid, "solid"}, {Mark::Broken, "broken"}, {Mark::SolidSolid, "solid solid"},
         {Mark::SolidBroken, "solid broken"}, {Mark::BrokenSolid, "broken solid"}, {Mark::BrokenBroken, "broken broken"}, {Mark::BottsDots, "botts dots"},
         {Mark::Grass, "grass"}, {Mark::Curb, "curb"}, {Mark::Custom, "custom"}, {Mark::Edge, "edge"}};
+    using Way = odr::RoadObject::Orientation;
+    const auto along = [](const std::optional<Way>& way) { return way.value_or(Way::None) != Way::Negative ? "true" : "false"; };
+    const auto against = [](const std::optional<Way>& way) { return way.value_or(Way::None) != Way::Positive ? "true" : "false"; };
+    const auto text = [](const std::optional<std::string>& s) { return s.value_or(""); };
+    for (const auto& [_, road] : map.id_to_road)
+    {
+        for (const auto& [_, g] : road.id_to_signal)
+            std::printf("B\tsignal\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%zu\t0\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t0\t%.17g\t%.17g\t0\t%.17g\n", road.id.c_str(),
+                        g.id.c_str(), text(g.type).c_str(), text(g.subtype).c_str(), text(g.name).c_str(), along(g.orientation), against(g.orientation),
+                        g.validities.size(), g.s, g.t, g.z_offset, g.hOffset.value_or(0), g.pitch.value_or(0), g.roll.value_or(0), g.width.value_or(0),
+                        g.height.value_or(0), g.value.value_or(0));
+        for (const auto& [_, o] : road.id_to_object)
+        {
+            double sum = 0;
+            for (const auto& outline : o.outlines)
+                for (const auto& c : outline.outline)
+                    sum += c.pt[0] + 2 * c.pt[1] + 3 * c.pt[2] + 4 * c.height;
+            for (const auto& r : o.repeats)
+                sum += r.s + 2 * r.length + 3 * r.distance + 4 * r.t_start.value_or(0) + 5 * r.t_end.value_or(0) + 6 * r.z_offset_start.value_or(0) + 7 * r.z_offset_end.value_or(0);
+            std::printf("B\tobject\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%zu\t%zu\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\t%.17g\n", road.id.c_str(),
+                        o.id.c_str(), text(o.type).c_str(), text(o.subtype).c_str(), text(o.name).c_str(), along(o.orientation), against(o.orientation),
+                        o.repeats.size(), o.outlines.size(), o.s.value_or(0), o.t.value_or(0), o.z_offset.value_or(0), o.hdg.value_or(0), o.pitch.value_or(0),
+                        o.roll.value_or(0), o.length.value_or(0), o.width.value_or(0), o.height.value_or(0), o.radius.value_or(0), sum);
+        }
+    }
+    using Change = odr::RoadMark::LaneChange;
+    const std::map<Change, const char*> changes{{Change::Both, "both"}, {Change::Increase, "increase"}, {Change::Decrease, "decrease"}, {Change::None, "none"}};
     for (const auto& [_, road] : map.id_to_road)
         for (const auto& [_, section] : road.s_to_lane_section)
             for (const auto& [_, lane] : section.id_to_lane)
                 for (const auto& [offset, mark] : lane.s_to_road_mark)
-                    std::printf("M\t%s\t%.17g\t%d\t%.17g\t%s\n", road.id.c_str(), section.s, lane.id, offset - section.s, mark.type ? kinds.at(*mark.type) : "?");
+                    std::printf("M\t%s\t%.17g\t%d\t%.17g\t%s\t%s\n", road.id.c_str(), section.s, lane.id, offset - section.s, mark.type ? kinds.at(*mark.type) : "?",
+                                mark.lane_change ? changes.at(*mark.lane_change) : "?");
     const auto lane_of = [&map](const odr::LaneKey& key) -> const odr::Lane&
     { return map.id_to_road.at(key.road_id).s_to_lane_section.at(key.lane_section_s).id_to_lane.at(key.lane_id); };
     for (const auto& e : graph.edges)

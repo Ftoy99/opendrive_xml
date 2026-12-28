@@ -3,8 +3,8 @@ namespace opendrive_xml
 
 @derive(Copy, Eq, Show)
 pub struct RouteOptions {
-    /// Lets the route change to the lane beside, at the cost of that many metres each time. Without, it
-    /// only goes on to successors.
+    /// Lets the route change to the lane beside where the road marks do, at the cost of that many metres
+    /// each time. Without, it only goes on to successors.
     pub change_metres: Option<f64> = .None
 }
 
@@ -62,7 +62,7 @@ pub fn LaneMap.route(map: LaneMap, from: u64, to: u64, options: RouteOptions) ->
         }
         if options.change_metres is .Some(metres) {
             let aside = cost[at] + std.f64.max(metres, 0.0)
-            let sides: [Option<u32>; 2] = [lane.left, lane.right]
+            let sides: [Option<u32>; 2] = [if lane.change_left { lane.left } else { .None }, if lane.change_right { lane.right } else { .None }]
             for side in sides {
                 if side is .Some(s) && aside < cost[s.to_u64()] {
                     cost[s.to_u64()] = aside

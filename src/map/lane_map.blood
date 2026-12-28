@@ -49,6 +49,8 @@ pub struct MapOptions {
     /// that form loops. Then every lane has a successor. Fails with `Empty` if nothing is left, as for
     /// a single road with two ends.
     pub connected_only: bool = false
+    /// Off: `LaneMap.road_edges` stays empty, which saves up to half of the time.
+    pub road_edges: bool = true
 }
 
 /// A driving lane of one lane section, or a bike lane. Other lanes are named by their position in
@@ -70,6 +72,9 @@ pub struct Lane {
     /// Neighbours in the same direction, seen in driving direction.
     pub left: Option<u32> = .None
     pub right: Option<u32> = .None
+    /// Whether the road marks let one change to them, at least on a part of the lane.
+    pub change_left: bool = false
+    pub change_right: bool = false
     pub bikes_only: bool = false
     /// Stands at the end of the lane.
     pub sign: Sign = .None
@@ -245,12 +250,16 @@ pub fn Document.lane_map(doc: Document, options: MapOptions) -> LaneMap fails { 
             successors: onward,
             left: kept(new_index, piece.left),
             right: kept(new_index, piece.right),
+            change_left: piece.change_left && kept(new_index, piece.left).is_some(),
+            change_right: piece.change_right && kept(new_index, piece.right).is_some(),
             bikes_only: piece.bikes,
         })
     }
     map.marks = place_signals(doc, net, successors, new_index, mut map, mut skipped)
     place_objects(doc, mut map, mut skipped)
-    road_edges(net, mut map)?
+    if options.road_edges {
+        road_edges(net, mut map)?
+    }
     check_map(map)?
     skipped.for_each { what, times => map.report.skipped.push(Skipped { what: what.clone(), count: times }) }
     map

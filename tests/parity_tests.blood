@@ -1,6 +1,22 @@
 /// Answers of esmini 3.13.0 and libOpenDRIVE (f26ea36), written by `benchmark/compare.py`, against ours.
 namespace opendrive_xml
 
+fn change_text(m: RoadMark) -> str {
+    match m.change {
+        .Some(change) => match change { .Both => "both", .Increase => "increase", .Decrease => "decrease", .None => "none" },
+        .None => "?",
+    }
+}
+
+fn thing_text(what: str, road: str, id: str, kind: str, subtype: str, name: str, numbers: [f64; 9]) -> str {
+    let out = "$what $road $id $kind $subtype $name"
+    for x in numbers {
+        // Theirs are rounded to six places.
+        out.push(" ${std.f64.round(x * 1000000.0).to_i64()}")
+    }
+    out
+}
+
 /// Compares with one file of answers: places and heights to within `near` metres, the nearest places on a
 /// road, all road marks and all links.
 fn agrees(map: str, tool: str, near: f64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error, std.Malformed } {
@@ -14,6 +30,7 @@ fn agrees(map: str, tool: str, near: f64) -> str needs { std.sys.Fs } fails { st
     let index = doc.road_index()?
     let theirs: Set<str> = Set.new()
     let marks: Set<str> = Set.new()
+    let things: Set<str> = Set.new()
     let places: u64 = 0
     for line in answers.lines() {
         let f = line.split("\t")
@@ -24,7 +41,15 @@ fn agrees(map: str, tool: str, near: f64) -> str needs { std.sys.Fs } fails { st
         let r = roads.lookup(f[1]) ?? 0
         let road = doc.roads[r].clone()
         if f[0] == "M" {
-            let _ = marks.insert("${f[1]} ${std.num.parse_f64(f[2])?} ${f[3]} ${std.num.parse_f64(f[4])?} ${f[5]}")
+            let _ = marks.insert("${f[1]} ${std.num.parse_f64(f[2])?} ${f[3]} ${std.num.parse_f64(f[4])?} ${f[5]} ${f[6]}")
+            continue
+        }
+        if f[0] == "B" {
+            let numbers: [f64; 9] = [0.0; 9]
+            for k in 0..9 {
+                numbers[k] = std.num.parse_f64(f[11 + k])?
+            }
+            let _ = things.insert(thing_text(f[1], f[2], f[3], f[4], f[5], f[6], numbers))
             continue
         }
         if f[0] == "N" {
@@ -84,17 +109,29 @@ fn agrees(map: str, tool: str, near: f64) -> str needs { std.sys.Fs } fails { st
         for road in doc.roads {
             for section in road.sections {
                 for m in section.center_marks {
-                    let _ = painted.insert("${road.id} ${section.s} 0 ${m.s} ${m.kind}")
+                    let _ = painted.insert("${road.id} ${section.s} 0 ${m.s} ${m.kind} ${change_text(m)}")
                 }
                 for lane in section.lanes {
                     for m in lane.marks {
-                        let _ = painted.insert("${road.id} ${section.s} ${lane.id} ${m.s} ${m.kind}")
+                        let _ = painted.insert("${road.id} ${section.s} ${lane.id} ${m.s} ${m.kind} ${change_text(m)}")
                     }
                 }
             }
         }
         if painted != marks {
             return "${painted.len()} road marks, not the ${marks.len()} of libOpenDRIVE"
+        }
+        let found: u64 = 0
+        for road in doc.roads {
+            for g in road.signals {
+                found += if things.contains(thing_text("signal", road.id, g.id, g.kind, g.subtype.replace("-1", ""), g.name, [g.s, g.t, g.z_offset, g.heading, g.pitch, g.roll, 0.0, g.width, g.height])) { 1 } else { 0 }
+            }
+            for o in road.objects {
+                found += if things.contains(thing_text("object", road.id, o.id, o.kind, o.subtype, o.name, [o.s, o.t, o.z_offset, o.heading, o.pitch, o.roll, o.length, o.width, o.height])) { 1 } else { 0 }
+            }
+        }
+        if found != things.len() {
+            return "$found signals and objects, not the ${things.len()} of libOpenDRIVE"
         }
         let ours: Set<str> = Set.new()
         let lanes = doc.lane_map(.{})?

@@ -343,3 +343,13 @@ fn way(id: str, x: i64, signals: str, before: str) -> str {
     let lane_link = if before.is_empty() { "" } else { "<link><predecessor id=\"-1\"/></link>" }
     "<road id=\"$id\" length=\"20\">$link<planView><geometry s=\"0\" x=\"$x\" y=\"0\" hdg=\"0\" length=\"20\"><line/></geometry></planView><lanes><laneSection s=\"0\"><right><lane id=\"-1\" type=\"driving\">$lane_link<width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane></right></laneSection></lanes>$signals</road>"
 }
+
+test "crosswalks past the limit are counted" {
+    let many = "<objects>"
+    for _ in 0..MAX_ROAD_CROSSWALKS + 2 {
+        many.push("<object type=\"crosswalk\" s=\"5\" t=\"0\"/>")
+    }
+    let map = parse(one_road("$many</objects>", ""))?.lane_map(.{})?
+    assert map.marks.len() == MAX_ROAD_CROSSWALKS
+    assert map.report.skipped.contains(Skipped { what: "object:crosswalk", count: 2 })
+}

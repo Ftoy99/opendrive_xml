@@ -1,33 +1,72 @@
-/// XML text to a flat element tree. Text, comments and DOCTYPE are ignored; no entity is expanded.
+/// XML text to a flat element tree that points into the text. Text other than that of `<geoReference>`,
+/// comments and DOCTYPE are ignored; only the entities that XML itself has are replaced.
 namespace opendrive_xml
 
-priv struct Element {
-    name: str,
-    /// Its attributes are `attrs[from..to]` of the tree.
-    from: u64,
-    to: u64,
-    children: Vec<u64>,
-}
+/// Where an element's start tag is in the text, and the element after it and all that is in it.
+@derive(Copy)
+priv struct Element { start: u32, name_end: u32, end: u32, after: u32, empty: bool }
 
-/// Element 0 is the root.
+/// Element 0 is the root; an element's first child, if it has one, is the next.
 priv struct Tree {
     nodes: Vec<Element>,
-    attrs: Vec<(str, str)>,
+    /// Keeps the text.
+    scanner: xml.Scanner,
+    /// The text of `<geoReference>` in the header.
+    geo_reference: str,
+}
+
+priv fn name_bytes(t: Tree, node: u64) -> [u8] {
+    let e = t.nodes[node]
+    t.scanner.buffer()[e.start.to_u64() + 1..e.name_end.to_u64()]
+}
+
+priv fn name_of(t: Tree, node: u64) -> str {
+    xml.decode(name_bytes(t, node))
+}
+
+priv fn is_named(t: Tree, node: u64, name: str) -> bool {
+    std.bytes.eq(name_bytes(t, node), name)
+}
+
+priv fn find_attribute(t: Tree, node: u64, name: str) -> Option<xml.Attribute> {
+    let e = t.nodes[node]
+    let (start, name_end, end) = (e.start.to_u64(), e.name_end.to_u64(), e.end.to_u64())
+    let tag = xml.Token {
+        kind: if e.empty { .EmptyTag } else { .StartTag }, start, end, name_start: start + 1, name_end, prefix_end: start + 1,
+        local_start: start + 1, body_start: name_end, body_end: end, attr_count: 0,
+    }
+    tag.attr_qualified(t.scanner.buffer(), name)
 }
 
 priv fn attribute(t: Tree, node: u64, name: str) -> Option<str> {
-    for i in t.nodes[node].from..t.nodes[node].to {
-        if t.attrs[i].0 == name {
-            return .Some(t.attrs[i].1.clone())
-        }
+    match find_attribute(t, node, name) {
+        .Some(a) => .Some(a.value(t.scanner.buffer())),
+        .None => .None,
     }
-    .None
+}
+
+/// The children of an element, for `next_child`.
+@derive(Copy)
+priv struct Children { at: u64, end: u64 }
+
+priv fn children_of(t: Tree, node: u64) -> Children {
+    Children { at: node + 1, end: t.nodes[node].after.to_u64() }
+}
+
+priv fn next_child(mut c: Children, t: Tree) -> Option<u64> {
+    if c.at >= c.end {
+        return .None
+    }
+    let child = c.at
+    c.at = t.nodes[child].after.to_u64()
+    .Some(child)
 }
 
 /// First child with this name.
 priv fn first_child(t: Tree, node: u64, name: str) -> Option<u64> {
-    for c in t.nodes[node].children {
-        if t.nodes[c].name == name {
+    let all = children_of(t, node)
+    while next_child(mut all, t) is .Some(c) {
+        if is_named(t, c, name) {
             return .Some(c)
         }
     }
@@ -39,11 +78,10 @@ priv fn parse_tree(text: str) -> Tree fails { Error } {
         fail bad(.Limit, "", "file larger than MAX_BYTES")
     }
     let scanner = xml.Scanner.with_options(.{ max_token_bytes: 1048576, max_attributes: MAX_ATTRIBUTES })
-    let bytes = std.bytes.of_str(text)
-    let skip: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
-    scanner.push(bytes.view_of()[skip..bytes.len()])
+    scanner.push(if text.starts_with("\u{FEFF}") { text[3..text.len()] } else { text })
     scanner.finish()
-    let tree = Tree { nodes: [], attrs: [] }
+    let nodes: Vec<Element> = []
+    let geo_reference = ""
     let open: Vec<u64> = []
     while true {
         let step = try { scanner.next()? } catch {
@@ -56,45 +94,52 @@ priv fn parse_tree(text: str) -> Tree fails { Error } {
         let buf = scanner.buffer()
         match token.kind {
             .StartTag | .EmptyTag => {
-                if tree.nodes.len() >= MAX_ELEMENTS || open.len() >= MAX_DEPTH {
+                if nodes.len() >= MAX_ELEMENTS || open.len() >= MAX_DEPTH {
                     fail bad(.Limit, "", "more than MAX_ELEMENTS elements or MAX_DEPTH levels")
                 }
-                let index = tree.nodes.len()
-                if open.is_empty() {
-                    if index != 0 {
-                        fail bad(.Syntax, "", "more than one root element")
-                    }
-                } else {
-                    tree.nodes[open[open.len() - 1]].children.push(index)
+                let index = nodes.len()
+                if open.is_empty() && index != 0 {
+                    fail bad(.Syntax, "", "more than one root element")
                 }
-                let from = tree.attrs.len()
-                let all = token.attrs(buf)
-                while all.next(buf) is .Some(a) {
-                    tree.attrs.push((utf8(a.qualified(buf))?, a.value(buf)))
-                }
-                tree.nodes.push(Element { name: utf8(token.qualified(buf))?, from, to: tree.attrs.len(), children: [] })
-                if token.kind is .StartTag {
+                let empty = token.kind is .EmptyTag
+                nodes.push(Element {
+                    start: token.start.to_u32(), name_end: token.name_end.to_u32(), end: token.end.to_u32(), after: (index + 1).to_u32(), empty,
+                })
+                if !empty {
                     open.push(index)
                 }
             },
             .EndTag => {
                 let top = open.pop() ?? std.u64.MAX
-                if top == std.u64.MAX || tree.nodes[top].name != utf8(token.qualified(buf))? {
+                let matches = top != std.u64.MAX && {
+                    let e = nodes[top]
+                    std.bytes.eq(token.qualified(buf), buf[e.start.to_u64() + 1..e.name_end.to_u64()])
+                }
+                if !matches {
                     fail bad(.Syntax, "", "end tag does not match")
                 }
+                nodes[top].after = nodes.len().to_u32()
             },
             .Text | .Cdata => {
-                if open.is_empty() && !utf8(token.content(buf))?.trim().is_empty() {
+                if open.is_empty() && !xml.decode(token.content(buf)).trim().is_empty() {
                     fail bad(.Syntax, "", "text outside the root element")
+                }
+                if open.len() == 3 {
+                    let (a, b) = (nodes[open[1]], nodes[open[2]])
+                    if std.bytes.eq(buf[a.start.to_u64() + 1..a.name_end.to_u64()], "header")
+                        && std.bytes.eq(buf[b.start.to_u64() + 1..b.name_end.to_u64()], "geoReference") {
+                        let part = token.content(buf)
+                        geo_reference.push(if token.kind is .Cdata { utf8(part)? } else { xml.decode(part) })
+                    }
                 }
             },
             .Comment | .Pi | .Declaration => {},
         }
     }
-    if !open.is_empty() || tree.nodes.is_empty() {
+    if !open.is_empty() || nodes.is_empty() {
         fail bad(.Syntax, "", "file ends inside an element or has none")
     }
-    tree
+    Tree { nodes, scanner, geo_reference }
 }
 
 priv fn utf8(bytes: [u8]) -> str fails { Error } {

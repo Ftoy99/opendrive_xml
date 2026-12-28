@@ -6,22 +6,38 @@ ASAM OpenDRIVE 1.4 to 1.7. Tried on CARLA's Town01 to Town07 and nine maps of es
 
 - Plan view: `line`, `arc`, `spiral`, `poly3`, `paramPoly3` (`normalized`, the default, or `arcLength`). Both are walked by the length of the curve, for `paramPoly3` stretched to the `length` of the record.
 - `laneOffset`, lane sections, cubic `width` records, or `border` records where a lane has no `width`. Borders are measured from the reference line, so `laneOffset` does not move them; `parse` turns them into widths.
-- `elevation` and `superelevation`. The road leans about its reference line, at a right angle to the way uphill.
-- `roadMark` on lanes and on the centre lane: `sOffset`, `type`, `color`, `width` (else 0.12 m, or 0.25 m for `weight="bold"`), and the lines of a `<type>`. The junction that a road is part of.
+- `elevation`, `superelevation`, lateral `shape`, `crossfall` and lane `height`: see Heights.
+- The header's `name`, `geoReference` and `offset`, kept as they are. Nothing is moved by the offset or turned into longitude and latitude.
+- The `type` of a road (`town`, `motorway` and so on) from each `s` on, `bridge` and `tunnel`, and the `priority` of roads in a junction.
+- `roadMark` on lanes and on the centre lane: `sOffset`, `type`, `color`, `width` (else 0.12 m, or 0.25 m for `weight="bold"`), `laneChange`, and the lines of a `<type>` or of `explicit`. The junction that a road is part of.
 - Lane types `driving`, `entry`, `exit`, `onRamp`, `offRamp`, `connectingRamp`, `mwyEntry`, `mwyExit`, `slipLane` become lanes: one per lane section.
 - Road links, lane links, junction connections with connecting roads, and those of direct junctions, whose links hold in both directions.
 - `speed` on lanes and road types, in `m/s`, `km/h` or `mph`. A lane takes the lowest limit in force in its section; with none, 13.9 m/s, counted in `default_limit_lanes`.
 - `rule` `RHT` (default) or `LHT`, the same on every road.
-- `signal`, `signalReference`, `controller` and crosswalk objects: see Signals.
+- Every `signal` and `signalReference` with its codes, text, value, place, size and lanes, and every `controller`. What the lane map makes of them: see Signals.
+- Every `object`: trees, poles, barriers, buildings, crosswalks and so on, with its place, size, `repeat`s and `outline`s.
 - `biking` lanes become lanes for bikes only.
 - `parking` lanes at least 2 m wide have a parking place every 6 m, not within 5 m of the ends of the road nor in junctions.
 - `object`s of type `parkingSpace` with `length` and `width`, at least 4.5 by 1.8 m and clear of the lanes, are parking places; the car stands along the longer side. A road that has any gets none from its parking lanes.
 - `object`s of type `building` are walls: the first `outline` (`cornerLocal` or `cornerRoad`), else the box of `length` and `width`.
 
+## Heights
+
+The surface at `s` and `t` is, on top of each other:
+
+1. `elevation`, the height of the reference line;
+2. a straight line across, which leans by `superelevation` about the reference line;
+3. `shape`, the height above that line. Between two `s` it changes evenly; before the first and after the last it stays;
+4. `crossfall`, a slope down and away from the reference line, on one side or both;
+5. the `height` of the lane, evenly from its inner to its outer border, and evenly from one record to the next. Before the first record it grows from 0 at the start of the section, as in libOpenDRIVE.
+
+The last three are measured at a right angle to the leaning road. `pose_at`, `near` and the lane map all use this surface, but the road edges of a lane map leave out the last one. On a border the lane further in counts, on the centre line none.
+A record of the last three with a bad number is counted, not refused. The `pitch` and `roll` of `pose_at` are those of the road without the last three.
+
 ## How the map is built
 
 - Centre lines run in driving direction, within `MAX_DEVIATION` (2 cm) of the curve.
-- Neighbours are adjacent driving lanes on the same side of the centre lane.
+- Neighbours are adjacent driving lanes on the same side of the centre lane. `change_left` and `change_right` say whether the road marks allow going there on at least 1 m of the lane (or half of it, if it is shorter than 2 m): by `laneChange`, and if the mark has none, not across `solid`, `solid solid`, `curb`, `grass` or `edge`.
 - A lane's width is the mean over its samples, at least 0.1 m.
 - Linked lane ends become the same point if at most `MAX_JOIN` (0.5 m) apart. Further apart, the link is dropped and counted. A lane less than 0.1 m wide at such an end opens or closes there: it may be half the other lane's width further away, and it alone moves. The shift is spread over the last 10 m of each lane (`JOIN_BLEND`), so lanes meet without a kink; there a lane may be off its curve by up to the shift.
 - A step in width, lane offset or plan view in the middle of a lane section is eased in the same way, 10 m on either side. The edges keep the step.
@@ -49,7 +65,9 @@ ASAM OpenDRIVE 1.4 to 1.7. Tried on CARLA's Town01 to Town07 and nine maps of es
 
 ## Not read
 
-Counted by kind in `skipped`: lateral `shape` and `crossfall`, lane `height`, borders of lanes that have widths too, other signals (`signal:TYPE`) and those with no junction close ahead or no lane, controllers without a light on the map, other objects and those that miss what is needed (`object:TYPE`), parking lanes where nobody can stand (`lane:parking`), the repeats of an object that is used (`object:repeat`), `explicit` and `sway` in road marks, other lane types (`lane:sidewalk` and so on), `biking` lanes that `connected_only` leaves out (`lane:biking`), junction priorities and any other element.
+Counted by kind in `skipped`: borders of lanes that have widths too, `sway` in road marks, the parts of an object not named above (such as `object:material`), `objectReference`, the `dependency` of signals, `userData` and any other element.
+
+Counted in `LaneMap.report`, because the lane map has no use for them, though the `Document` has them: other signals (`signal:TYPE`) and those with no junction close ahead or no lane, controllers without a light on the map, other objects and those that miss what is needed (`object:TYPE`), the repeats of an object that is used (`object:repeat`), parking lanes where nobody can stand (`lane:parking`), other lane types (`lane:sidewalk` and so on), and `biking` lanes that `connected_only` leaves out (`lane:biking`).
 
 `sidewalk` lanes are not used because they make no network: each is one lane per road, hardly ever linked through junctions or to a crosswalk.
 
@@ -73,7 +91,7 @@ Refused: `singleSide` lane sections, roads with different `rule`s.
 | Sampled boundary points, total road edge | 40,000,000, 100,000 km |
 | Grid entries and tests while opening edges | 40,000,000, 1,000,000,000 |
 | Links followed through lanes shorter than 1 m | 10,000,000 |
-| Signals, crosswalks, and parking spaces with buildings, read per road | 1,000 each; the rest are counted |
+| Signals and objects read per road, crosswalks used | 1,000, 100,000 and 1,000; the rest are counted |
 | Walls of buildings | 20,000; further buildings are counted |
 
 The limits leave room for large maps, so a small file made to do harm can still cost something: the worst one that we made, 0.9 MB of roads on top of each other, takes 6 seconds and 0.4 GB before it is refused.
@@ -88,22 +106,24 @@ The limits leave room for large maps, so a small file made to do harm can still 
 ## Routes
 
 - `LaneMap.route` gives the shortest way by length of the lane lines, from the start of one lane to the end of the other. Speed limits, signs and marks do not matter to it.
-- With `change_metres` it may go over to `left` or `right`, at the start of a lane. It does not look at whether the road mark allows that.
+- With `change_metres` it may go over to `left` or `right`, at the start of a lane, if `change_left` or `change_right` allows it.
 
 ## Writing
 
 `Document.write` gives OpenDRIVE 1.7. `parse` reads the same document back. Lost is all that a `Document` does not hold:
 
-- everything that `skipped` counts, the header but for the version, and names;
-- the `type` of roads (`town`, `motorway`), written as `unknown`;
-- of road marks: `laneChange`, `material`, `height`, and `weight`, which becomes a width;
-- of signals: `country`, `subtype`, `name`, size and height; the sign codes stay;
-- of crosswalks: all but `s`. Of other objects: names, ids and heights.
+- everything that `skipped` counts, such as `userData`;
+- of the header: the date, vendor and extent; the names of roads and junctions;
+- of signals: `length` and `countryRevision`; of objects: `dynamic`, `validLength`, `perpToRoad`; of outlines: ids, `fillType`, `laneType`; of tunnels: `lighting` and `daylight`;
+- of road marks: `material`, `height`, and `weight`, which becomes a width.
 
 Lanes that had borders have widths, and limits are in m/s, one per lane.
 
 ## Known weak spots
 
+- `crossfall` was only checked by hand: neither esmini nor libOpenDRIVE reads it.
+- The `level` of a lane is ignored: a lane marked so leans with the road like the others.
+- A raised surface on a leaning road moves a little sideways as well. `near` does not make up for that: 10 cm up at a lean of 5% are 5 mm.
 - Where a file gives no heights, a bridge over a road removes edges where they overlap, as at a junction.
 - A median or gap narrower than 0.1 m between two driving lanes gets no edges. Where outlines meet at a shallow angle, an edge may lie up to about 0.1 m inside the surface.
 - A lane that opens from no width without a link in the file gets none: it can only be reached by changing lanes.

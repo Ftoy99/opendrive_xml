@@ -35,7 +35,7 @@ class Position(ctypes.Structure):
 
 class Answers:
     def __init__(self, text=""):
-        self.points, self.lanes, self.links, self.near, self.marks, self.metres, self.routes = {}, {}, set(), {}, set(), {}, {}
+        self.points, self.lanes, self.links, self.near, self.marks, self.metres, self.routes, self.things = {}, {}, set(), {}, set(), {}, {}, set()
         for line in text.splitlines():
             kind, *f = line.split("\t")
             if kind == "P":
@@ -45,7 +45,10 @@ class Answers:
             elif kind == "N":
                 self.near[tuple(f[:4])] = tuple(map(float, f[4:]))
             elif kind == "M":
-                self.marks.add((f[0], round(float(f[1]), 6), int(f[2]), round(float(f[3]), 6), f[4]))
+                self.marks.add((f[0], round(float(f[1]), 6), int(f[2]), round(float(f[3]), 6), *f[4:]))
+            elif kind == "B":
+                # libOpenDRIVE has no type and subtype for -1 and none.
+                self.things.add((*("" if v in ("-1", "none") else v for v in f[:10]), *(round(float(v), 6) + 0.0 for v in f[10:])))
             elif kind == "L":
                 self.links.add((*lane(f), *lane(f[3:])))
             elif kind == "W":
@@ -147,6 +150,7 @@ def write(path, answers):
     lines += [("C", *map(str, k), *(f"{v:.9f}" for v in p)) for k, p in list(answers.lanes.items())[::11]]
     lines += [("N", *k, *(f"{v:.9f}" for v in p)) for k, p in list(answers.near.items())[::3]]
     lines += [("M", *map(str, mark)) for mark in sorted(answers.marks)]
+    lines += [("B", *map(str, thing)) for thing in sorted(answers.things)]
     lines += [("L", *map(str, link)) for link in sorted(answers.links)]
     with open(path, "w") as out:
         out.write("".join("\t".join(line) + "\n" for line in lines))
@@ -191,6 +195,7 @@ def main():
             further = max(((v[1] - v[2], k) for k, v in theirs.near.items()), default=(0.0, None))
             print(f"  {name:12} nearest {len(theirs.near)}: ours further by at most {further[0] * 1000:.4f} mm at {further[1]}, theirs by {max((v[2] - v[1] for v in theirs.near.values()), default=0.0) * 1000:.4f} mm")
             print(f"  {name:12} marks {len(theirs.marks)}: {len(ours.marks - theirs.marks)} only ours, {len(theirs.marks - ours.marks)} only theirs", *sorted(ours.marks ^ theirs.marks)[:3])
+            print(f"  {name:12} signals and objects {len(theirs.things)}: {len(ours.things - theirs.things)} only ours, {len(theirs.things - ours.things)} only theirs", *sorted(ours.things ^ theirs.things)[:2])
             both, mine, others, excess = routes(ours, theirs)
             print(f"  {name:12} routes {both}: {mine} only ours, {others} only theirs, ours longer by at most {excess * 1000:.4f} mm")
         line = "  time:"

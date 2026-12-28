@@ -12,10 +12,9 @@ fn elevation(a: f64, b: f64) -> str {
 }
 
 test "height, slope and lean of a road" {
-    let lean = "<lateralProfile><superelevation s=\"0\" a=\"0\" b=\"0\" c=\"0\" d=\"0\"/><superelevation s=\"50\" a=\"0.1\" b=\"0\" c=\"0\" d=\"0\"/><shape s=\"0\" t=\"0\" a=\"0\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
+    let lean = "<lateralProfile><superelevation s=\"0\" a=\"0\" b=\"0\" c=\"0\" d=\"0\"/><superelevation s=\"50\" a=\"0.1\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
     let doc = parse("<OpenDRIVE>${deck("a", 0.0, "${elevation(2.0, 0.0)}$lean")}${deck("b", 0.0, elevation(2.0, 0.05))}${deck("c", 0.0, "${elevation(2.0, 0.05)}$lean")}</OpenDRIVE>")?
-    assert doc.skipped.lookup("shape") == .Some(3) || doc.skipped.lookup("shape") == .Some(2)
-    assert doc.skipped.lookup("elevation").is_none() && doc.skipped.lookup("superelevation").is_none()
+    assert doc.skipped.is_empty()
     // Level first, then the left side is higher.
     let p = doc.roads[0].pose_at(20.0, 3.0)
     assert close(p.z, 2.0, 1.0e-12) && p.roll == 0.0 && close(p.y, 3.0, 1.0e-12)
@@ -72,5 +71,84 @@ test "impossible heights are refused" {
     let lean = "<lateralProfile><superelevation s=\"0\" a=\"1.5\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
     for bad_one in [lean, elevation(60000.0, 0.0)] {
         assert error_kind("<OpenDRIVE>${deck("a", 0.0, bad_one)}</OpenDRIVE>") == .Some(.Geometry)
+    }
+}
+
+fn shape(s: f64, t: f64, a: f64, b: f64) -> str {
+    "<shape s=\"$s\" t=\"$t\" a=\"$a\" b=\"$b\" c=\"0\" d=\"0\"/>"
+}
+
+test "the shape across, crossfall and raised lanes give the surface its height" {
+    // 2 cm per metre down to the right from s = 20 on, 6 cm at s = 40, halfway between them 4 cm.
+    let shapes = "<lateralProfile>${shape(40.0, -10.0, -0.6, 0.06)}${shape(20.0, 0.0, 0.0, 0.0)}${shape(20.0, -10.0, -0.2, 0.02)}${shape(40.0, 0.0, 0.0, 0.0)}</lateralProfile>"
+    let road = parse("<OpenDRIVE>${deck("a", 0.0, shapes)}</OpenDRIVE>")?.roads[0].clone()
+    let expected: [(f64, f64, f64); 6] = [(0.0, -3.0, -0.06), (20.0, -3.0, -0.06), (30.0, -3.0, -0.12), (40.0, -3.0, -0.18), (90.0, -3.0, -0.18), (30.0, 3.0, 0.0)]
+    for e in expected {
+        assert close(road.pose_at(e.0, e.1).z, e.2, 1.0e-12)
+    }
+    // Down on both sides, more on the left from s = 50 on.
+    let falls = "<lateralProfile><crossfall side=\"both\" s=\"0\" a=\"0.02\" b=\"0\" c=\"0\" d=\"0\"/><crossfall side=\"left\" s=\"50\" a=\"0.05\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
+    let roof = parse("<OpenDRIVE>${deck("a", 0.0, falls)}</OpenDRIVE>")?.roads[0].clone()
+    assert close(roof.pose_at(10.0, 3.0).z, -3.0 * std.f64.tan(0.02), 1.0e-12) && close(roof.pose_at(10.0, -3.0).z, -3.0 * std.f64.tan(0.02), 1.0e-12)
+    assert close(roof.pose_at(60.0, 3.0).z, -3.0 * std.f64.tan(0.05), 1.0e-12) && close(roof.pose_at(60.0, -3.0).z, -3.0 * std.f64.tan(0.02), 1.0e-12)
+    // A right lane of 3.5 m that rises over its first 10 m to 0.1 m inside and 0.2 m outside.
+    let kerb = deck("a", 0.0, "").replace("<right>$ONE_LANE", "<right>${ONE_LANE.replace("</lane>", "<height sOffset=\"10\" inner=\"0.1\" outer=\"0.2\"/></lane>")}")
+    let raised = parse("<OpenDRIVE>$kerb</OpenDRIVE>")?
+    let r = raised.roads[0].clone()
+    assert close(r.pose_at(5.0, -1.75).z, 0.075, 1.0e-12) && close(r.pose_at(50.0, -1.75).z, 0.15, 1.0e-12) && close(r.pose_at(50.0, -3.5).z, 0.2, 1.0e-12)
+    // Nothing on the border further in, on the other lane, and beside the road.
+    assert r.pose_at(50.0, 0.0).z == 0.0 && r.pose_at(50.0, 1.0).z == 0.0 && r.pose_at(50.0, -4.0).z == 0.0
+    let place = raised.road_index()?.near(raised, 0.0, -1.75, 5.0)[0]
+    assert close(place.z, 0.15, 1.0e-9)
+    for lane in raised.lane_map(.{})?.lanes {
+        for p in lane.points {
+            let s = if lane.id < 0 { p.x + 50.0 } else { 0.0 }
+            assert std.f32.abs(p.z - 0.015 * std.f32.min(s, 10.0)) < 0.0001
+        }
+    }
+}
+
+test "lanes follow an uneven, leaning, climbing road to 2 cm" {
+    provide { std.sys.Host } {
+        let doc = parse(load("hills.xodr")?)?
+        let map = doc.lane_map(.{})?
+        let seen: u64 = 0
+        for lane in map.lanes {
+            let road = doc.roads[lane.road].clone()
+            for k in 1..lane.points.len() {
+                let (a, b) = (lane.points[k - 1], lane.points[k])
+                let (x, y) = (0.5 * (a.x + b.x).to_f64(), 0.5 * (a.y + b.y).to_f64())
+                for place in doc.road_index()?.near(doc, x, y, 10.0) {
+                    // Near its ends a lane is moved to meet the next, which here leans less.
+                    if place.road == lane.road && place.s > JOIN_BLEND && place.s < road.length - JOIN_BLEND {
+                        assert place.lane == .Some(lane.id)
+                        let borders = road.borders_at(place.s)
+                        let i: u64 = if lane.id > 0 { road.sections[0].left - lane.id.to_u64() } else { road.sections[0].left + (-lane.id).to_u64() - 1 }
+                        let p = road.pose_at(place.s, 0.5 * (borders[i] + borders[i + 1]))
+                        assert std.f64.hypot(p.x - x, p.y - y) < 0.03 && std.f64.abs(p.z - 0.5 * (a.z + b.z).to_f64()) < 0.03
+                        seen += 1
+                    }
+                }
+            }
+        }
+        assert seen > 50
+    }
+}
+
+test "arcs of every size stay within 2 cm, also those that go round many times" {
+    for curvature in [-1.2566370614359172f64, 1.2566370614359172, 0.63, -0.25, -0.05, 0.004] {
+        let text = one_road("", "").replace("<line/>", "<arc curvature=\"$curvature\"/>")
+        let doc = parse(text)?
+        let lane = doc.lane_map(.{})?.lanes[0].clone()
+        let points = lane.points.clone()
+        // The middle of the lane is a circle round the centre of the arc.
+        let radius = std.f64.abs(1.0 / curvature + 1.5)
+        for k in 1..points.len() {
+            for share in [0.0f64, 0.5, 1.0] {
+                let x = points[k - 1].x.to_f64() * (1.0 - share) + points[k].x.to_f64() * share
+                let y = points[k - 1].y.to_f64() * (1.0 - share) + points[k].y.to_f64() * share
+                assert close(std.f64.hypot(x, y - 1.0 / curvature), radius, MAX_DEVIATION + 1.0e-4)
+            }
+        }
     }
 }

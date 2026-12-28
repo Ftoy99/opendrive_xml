@@ -23,6 +23,9 @@ test "the README" {
             assert close(middle.x, 22.0, 1.0e-9) && close(middle.y, if lanes[i].id > 0 { 1.75 } else { -1.75 }, 1.0e-9)
         }
 
+        let lanes_only = doc.lane_map(MapOptions { road_edges: false })?
+        assert lanes_only.lanes == map.lanes && lanes_only.road_edges.is_empty() && !map.road_edges.is_empty()
+
         let connected = doc.lane_map(MapOptions { connected_only: true })?
         for lane in connected.lanes {
             assert !lane.successors.is_empty()
@@ -52,6 +55,14 @@ test "the README" {
         let wider = map.route(from, to, RouteOptions { change_metres: .Some(50.0) })
         assert wider == .Some(route)
         doc.roads[0].sections[0].lanes[0].limit_mps = .Some(8.0)
+        for object in doc.roads[0].objects {
+            let place = road.pose_at(object.s, object.t)
+            assert std.f64.is_finite(place.x + place.z + object.z_offset + place.heading + object.heading)
+        }
+        for signal in doc.roads[0].signals {
+            assert !signal.kind.is_empty() && (signal.along || signal.against)
+        }
+        assert doc.header.geo_reference.is_empty() && doc.header.offset.is_none()
         let text = doc.write()?
         assert parse(text)?.roads == doc.roads
     }

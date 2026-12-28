@@ -114,8 +114,9 @@ priv fn Grid.gather(mut g: Grid, a: Xy, b: Xy, nx: f64, ny: f64, length: f64, re
         Xy { x: a.x + far * nx, y: a.y + far * ny, z: a.z }, Xy { x: b.x + far * nx, y: b.y + far * ny, z: b.z },
     ]
     let zone = around(corners[0..4], EDGE_REACH + SAFE)
-    for cx in cell_of(zone.x0)..=cell_of(zone.x1) {
-        for cy in cell_of(zone.y0)..=cell_of(zone.y1) {
+    let (first_x, first_y) = (cell_of(zone.x0), cell_of(zone.y0))
+    for cx in first_x..=cell_of(zone.x1) {
+        for cy in first_y..=cell_of(zone.y1) {
             g.tests += 1
             let .Some(cell) = g.cells.lookup(cx * 1000000 + cy) else { continue }
             g.tests += g.first[cell + 1] - g.first[cell]
@@ -126,6 +127,10 @@ priv fn Grid.gather(mut g: Grid, a: Xy, b: Xy, nx: f64, ny: f64, length: f64, re
                 let box = g.boxes[quad.to_u64()]
                 if box.x0 > zone.x1 || box.x1 < zone.x0 || box.y0 > zone.y1 || box.y1 < zone.y0
                     || box.z0 > zone.z1 + STOREY || box.z1 < zone.z0 - STOREY {
+                    continue
+                }
+                // A quad is in many cells: look at it in the first one only.
+                if (cx > first_x && cx > cell_of(box.x0)) || (cy > first_y && cy > cell_of(box.y0)) {
                     continue
                 }
                 // The same along and across the segment.
@@ -157,7 +162,8 @@ priv fn Grid.gather(mut g: Grid, a: Xy, b: Xy, nx: f64, ny: f64, length: f64, re
 priv fn Grid.met(mut g: Grid, p: Xy, along: f64, nx: f64, ny: f64, reach: [f64]) -> bool fails { Error } {
     // Also a little to either side: roads that meet may leave a crack between them.
     let beside: [f64; 3] = [0.0, EDGE_REACH, -EDGE_REACH]
-    for n in g.near {
+    for i in 0..g.near.len() {
+        let n = g.near[i]
         if along < n.from || along > n.to {
             continue
         }
@@ -165,6 +171,9 @@ priv fn Grid.met(mut g: Grid, p: Xy, along: f64, nx: f64, ny: f64, reach: [f64])
         for d in reach {
             for e in beside {
                 if inside_quad(g.quads[n.quad], Xy { x: p.x + d * nx + e * ny, y: p.y + d * ny - e * nx }) {
+                    // The next point is likely in the same quad.
+                    g.near[i] = g.near[0]
+                    g.near[0] = n
                     return true
                 }
             }

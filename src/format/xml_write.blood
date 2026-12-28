@@ -1,13 +1,17 @@
 /// A `Document` back to `.xodr`.
 namespace opendrive_xml
 
-priv fn text_out(mut out: std.bytes.Bytes, name: str, value: str, road: str) fails { Error } {
+/// XML 1.0 has no way to write some characters.
+priv fn check_text(name: str, value: str, road: str) fails { Error } {
     for c in value.chars() {
-        // XML 1.0 has no way to write these.
         if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xFFFE || c == 0xFFFF {
             fail bad(.BadValue, road, "$name has a character that XML cannot hold")
         }
     }
+}
+
+priv fn text_out(mut out: std.bytes.Bytes, name: str, value: str, road: str) fails { Error } {
+    check_text(name, value, road)?
     out.push_str(" $name=\"")
     xml.escape_attr(mut out, value)
     out.push_str("\"")
@@ -18,6 +22,33 @@ priv fn number_out(mut out: std.bytes.Bytes, name: str, x: f64, road: str) fails
         fail bad(.BadValue, road, "$name is not a number up to MAX_NUMBER")
     }
     out.push_str(" $name=\"$x\"")
+}
+
+/// What a file may leave out: empty texts, and 0.
+priv fn text_if(mut out: std.bytes.Bytes, name: str, value: str, road: str) fails { Error } {
+    if !value.is_empty() {
+        text_out(mut out, name, value, road)?
+    }
+}
+
+priv fn number_if(mut out: std.bytes.Bytes, name: str, x: f64, road: str) fails { Error } {
+    if x != 0.0 {
+        number_out(mut out, name, x, road)?
+    }
+}
+
+priv fn yes_no_if(mut out: std.bytes.Bytes, name: str, value: Option<bool>, yes: str, no: str) {
+    if value is .Some(v) {
+        out.push_str(" $name=\"${if v { yes } else { no }}\"")
+    }
+}
+
+priv fn side_out(mut out: std.bytes.Bytes, along: bool, against: bool) {
+    out.push_str(match (along, against) {
+        (true, false) => " orientation=\"+\"",
+        (false, true) => " orientation=\"-\"",
+        _ => " orientation=\"none\"",
+    })
 }
 
 priv fn poly_out(mut out: std.bytes.Bytes, element: str, s_name: str, p: Poly, road: str) fails { Error } {
@@ -86,24 +117,43 @@ priv fn marks_out(mut out: std.bytes.Bytes, marks: Vec<RoadMark>, road: str) fai
         text_out(mut out, "type", m.kind, road)?
         text_out(mut out, "color", m.color, road)?
         number_out(mut out, "width", m.width, road)?
-        if m.lines.is_empty() {
-            out.push_str("/>\n")
-            continue
+        if m.change is .Some(change) {
+            out.push_str(match change {
+                .Both => " laneChange=\"both\"",
+                .Increase => " laneChange=\"increase\"",
+                .Decrease => " laneChange=\"decrease\"",
+                .None => " laneChange=\"none\"",
+            })
         }
-        out.push_str("><type")
-        text_out(mut out, "name", m.kind, road)?
-        number_out(mut out, "width", m.width, road)?
         out.push_str(">")
-        for l in m.lines {
-            out.push_str("<line")
-            number_out(mut out, "length", l.length, road)?
-            number_out(mut out, "space", l.space, road)?
-            number_out(mut out, "tOffset", l.t, road)?
-            number_out(mut out, "sOffset", l.s, road)?
-            number_out(mut out, "width", l.width, road)?
-            out.push_str("/>")
+        if !m.lines.is_empty() {
+            out.push_str("<type")
+            text_out(mut out, "name", m.kind, road)?
+            number_out(mut out, "width", m.width, road)?
+            out.push_str(">")
+            lines_out(mut out, m.lines, true, road)?
+            out.push_str("</type>")
         }
-        out.push_str("</type></roadMark>\n")
+        if !m.explicit.is_empty() {
+            out.push_str("<explicit>")
+            lines_out(mut out, m.explicit, false, road)?
+            out.push_str("</explicit>")
+        }
+        out.push_str("</roadMark>\n")
+    }
+}
+
+priv fn lines_out(mut out: std.bytes.Bytes, lines: Vec<MarkLine>, spaced: bool, road: str) fails { Error } {
+    for l in lines {
+        out.push_str("<line")
+        number_out(mut out, "length", l.length, road)?
+        if spaced {
+            number_out(mut out, "space", l.space, road)?
+        }
+        number_out(mut out, "tOffset", l.t, road)?
+        number_out(mut out, "sOffset", l.s, road)?
+        number_out(mut out, "width", l.width, road)?
+        out.push_str("/>")
     }
 }
 
@@ -130,6 +180,13 @@ priv fn lane_out(mut out: std.bytes.Bytes, lane: RoadLane, road: str) fails { Er
         out.push_str("<speed sOffset=\"0.0\"")
         number_out(mut out, "max", limit, road)?
         out.push_str(" unit=\"m/s\"/>\n")
+    }
+    for h in lane.heights {
+        out.push_str("<height")
+        number_out(mut out, "sOffset", h.s, road)?
+        number_out(mut out, "inner", h.inner, road)?
+        number_out(mut out, "outer", h.outer, road)?
+        out.push_str("/>\n")
     }
     out.push_str("</lane>\n")
 }
@@ -158,76 +215,95 @@ priv fn section_out(mut out: std.bytes.Bytes, section: Section, road: str) fails
     out.push_str("</laneSection>\n")
 }
 
-/// The `type` that the signal had in its file if that still means the same, else the usual one.
-priv fn signal_type(signal: RoadSignal, meaning: Meaning) -> str {
-    let old = if signal.what.starts_with("signal:") { signal.what[7..signal.what.len()] } else { "" }
-    let fits = match meaning {
-        .Light => old == "1000001" || old == "1000009" || old == "1000010" || old == "1000011" || old == "1000012",
-        .Limit { .. } => old == "274" || old == "R2-1",
-        .Sign { sign } => match sign {
-            .Stop => old == "206" || old == "R1-1",
-            .Yield => old == "205" || old == "R1-2",
-            _ => old == "301" || old == "306",
-        },
-    }
-    if fits {
-        return old
-    }
-    match meaning {
-        .Light => "1000001",
-        .Limit { .. } => "274",
-        .Sign { sign } => match sign { .Stop => "206", .Yield => "205", _ => "306" },
-    }
-}
-
-priv fn signal_out(mut out: std.bytes.Bytes, signal: RoadSignal, road: str) fails { Error } {
-    let element = if signal.meaning.is_none() { "signalReference" } else { "signal" }
+priv fn signal_out(mut out: std.bytes.Bytes, g: RoadSignal, road: str) fails { Error } {
+    let element = if g.reference { "signalReference" } else { "signal" }
     out.push_str("<$element")
-    number_out(mut out, "s", signal.s, road)?
-    number_out(mut out, "t", signal.t, road)?
-    text_out(mut out, "id", signal.id, road)?
-    out.push_str(match (signal.along, signal.against) {
-        (true, false) => " orientation=\"+\"",
-        (false, true) => " orientation=\"-\"",
-        _ => " orientation=\"none\"",
-    })
-    if signal.meaning is .Some(meaning) {
-        text_out(mut out, "type", signal_type(signal, meaning), road)?
-        out.push_str(if meaning is .Light { " dynamic=\"yes\"" } else { " dynamic=\"no\"" })
-        out.push_str(" subtype=\"-1\" country=\"OpenDRIVE\" zOffset=\"0.0\"")
-        if meaning is .Limit { max_mps } {
-            number_out(mut out, "value", max_mps, road)?
-            out.push_str(" unit=\"m/s\"")
-        }
+    number_out(mut out, "s", g.s, road)?
+    number_out(mut out, "t", g.t, road)?
+    text_out(mut out, "id", g.id, road)?
+    side_out(mut out, g.along, g.against)
+    if !g.reference {
+        text_out(mut out, "type", g.kind, road)?
     }
+    number_out(mut out, "zOffset", g.z_offset, road)?
+    text_if(mut out, "subtype", g.subtype, road)?
+    text_if(mut out, "country", g.country, road)?
+    text_if(mut out, "name", g.name, road)?
+    text_if(mut out, "text", g.text, road)?
+    text_if(mut out, "unit", g.unit, road)?
+    yes_no_if(mut out, "dynamic", g.dynamic, "yes", "no")
+    if g.value is .Some(value) {
+        number_out(mut out, "value", value, road)?
+    }
+    number_if(mut out, "hOffset", g.heading, road)?
+    number_if(mut out, "pitch", g.pitch, road)?
+    number_if(mut out, "roll", g.roll, road)?
+    number_if(mut out, "width", g.width, road)?
+    number_if(mut out, "height", g.height, road)?
     out.push_str(">")
-    for l in signal.lanes {
+    for l in g.lanes {
         out.push_str("<validity fromLane=\"${l.0}\" toLane=\"${l.1}\"/>")
     }
     out.push_str("</$element>\n")
 }
 
-priv fn object_out(mut out: std.bytes.Bytes, o: RoadObject, id: u64, road: str) fails { Error } {
-    out.push_str("<object id=\"$id\"")
-    let usual = if o.building { "building" } else { "parkingSpace" }
-    let old = if o.what.starts_with("object:") { o.what[7..o.what.len()] } else { "" }
-    let kind = if old.lower() == usual.lower() { old } else { usual }
-    text_out(mut out, "type", kind, road)?
+priv fn pair_out(mut out: std.bytes.Bytes, name: str, value: Option<(f64, f64)>, road: str) fails { Error } {
+    if value is .Some(v) {
+        number_out(mut out, "${name}Start", v.0, road)?
+        number_out(mut out, "${name}End", v.1, road)?
+    }
+}
+
+priv fn object_out(mut out: std.bytes.Bytes, o: RoadObject, road: str) fails { Error } {
+    out.push_str("<object")
+    text_out(mut out, "id", o.id, road)?
+    text_if(mut out, "type", o.kind, road)?
+    text_if(mut out, "subtype", o.subtype, road)?
+    text_if(mut out, "name", o.name, road)?
     number_out(mut out, "s", o.s, road)?
     number_out(mut out, "t", o.t, road)?
-    number_out(mut out, "hdg", o.heading, road)?
-    number_out(mut out, "length", o.length, road)?
-    number_out(mut out, "width", o.width, road)?
-    out.push_str(" zOffset=\"0.0\">")
-    if !o.outline.is_empty() {
-        out.push_str("<outline>")
-        for c in o.outline {
-            out.push_str(if c.on_road { "<cornerRoad" } else { "<cornerLocal" })
-            number_out(mut out, if c.on_road { "s" } else { "u" }, c.u, road)?
-            number_out(mut out, if c.on_road { "t" } else { "v" }, c.v, road)?
-            out.push_str(if c.on_road { " dz=\"0.0\" height=\"0.0\"/>" } else { " z=\"0.0\" height=\"0.0\"/>" })
+    number_out(mut out, "zOffset", o.z_offset, road)?
+    side_out(mut out, o.along, o.against)
+    number_if(mut out, "hdg", o.heading, road)?
+    number_if(mut out, "pitch", o.pitch, road)?
+    number_if(mut out, "roll", o.roll, road)?
+    number_if(mut out, "length", o.length, road)?
+    number_if(mut out, "width", o.width, road)?
+    number_if(mut out, "height", o.height, road)?
+    number_if(mut out, "radius", o.radius, road)?
+    out.push_str(">")
+    for r in o.repeats {
+        out.push_str("<repeat")
+        number_out(mut out, "s", r.s, road)?
+        number_out(mut out, "length", r.length, road)?
+        number_out(mut out, "distance", r.distance, road)?
+        pair_out(mut out, "t", r.t, road)?
+        pair_out(mut out, "zOffset", r.z_offset, road)?
+        pair_out(mut out, "width", r.width, road)?
+        pair_out(mut out, "height", r.height, road)?
+        pair_out(mut out, "length", r.object_length, road)?
+        pair_out(mut out, "radius", r.radius, road)?
+        out.push_str("/>")
+    }
+    if !o.outlines.is_empty() {
+        out.push_str("<outlines>")
+        for k in 0..o.outlines.len() {
+            let outline = o.outlines[k].clone()
+            out.push_str("<outline id=\"$k\"")
+            yes_no_if(mut out, "outer", outline.outer, "true", "false")
+            yes_no_if(mut out, "closed", outline.closed, "true", "false")
+            out.push_str(">")
+            for c in outline.corners {
+                out.push_str(if c.on_road { "<cornerRoad" } else { "<cornerLocal" })
+                number_out(mut out, if c.on_road { "s" } else { "u" }, c.u, road)?
+                number_out(mut out, if c.on_road { "t" } else { "v" }, c.v, road)?
+                number_out(mut out, if c.on_road { "dz" } else { "z" }, c.z, road)?
+                number_out(mut out, "height", c.height, road)?
+                out.push_str("/>")
+            }
+            out.push_str("</outline>")
         }
-        out.push_str("</outline>")
+        out.push_str("</outlines>")
     }
     out.push_str("</object>\n")
 }
@@ -245,10 +321,11 @@ priv fn road_out(mut out: std.bytes.Bytes, road: Road) fails { Error } {
         link_out(mut out, "successor", road.successor, id)?
         out.push_str("</link>\n")
     }
-    for from in road.speeds {
+    for from in road.types {
         out.push_str("<type")
         number_out(mut out, "s", from.s, id)?
-        out.push_str(" type=\"unknown\">")
+        text_if(mut out, "type", from.kind, id)?
+        out.push_str(">")
         if from.limit_mps is .Some(limit) {
             out.push_str("<speed")
             number_out(mut out, "max", limit, id)?
@@ -268,10 +345,26 @@ priv fn road_out(mut out: std.bytes.Bytes, road: Road) fails { Error } {
         }
         out.push_str("</elevationProfile>\n")
     }
-    if !road.superelevations.is_empty() {
+    if !(road.superelevations.is_empty() && road.crossfall_left.is_empty() && road.crossfall_right.is_empty() && road.shapes.is_empty()) {
         out.push_str("<lateralProfile>\n")
         for p in road.superelevations {
             poly_out(mut out, "superelevation", "s", p, id)?
+        }
+        for p in road.crossfall_left {
+            poly_out(mut out, "crossfall side=\"left\"", "s", p, id)?
+        }
+        for p in road.crossfall_right {
+            poly_out(mut out, "crossfall side=\"right\"", "s", p, id)?
+        }
+        for p in road.shapes {
+            out.push_str("<shape")
+            number_out(mut out, "s", p.s, id)?
+            number_out(mut out, "t", p.across.s, id)?
+            number_out(mut out, "a", p.across.a, id)?
+            number_out(mut out, "b", p.across.b, id)?
+            number_out(mut out, "c", p.across.c, id)?
+            number_out(mut out, "d", p.across.d, id)?
+            out.push_str("/>\n")
         }
         out.push_str("</lateralProfile>\n")
     }
@@ -283,15 +376,19 @@ priv fn road_out(mut out: std.bytes.Bytes, road: Road) fails { Error } {
         section_out(mut out, s, id)?
     }
     out.push_str("</lanes>\n")
-    if !road.crosswalks.is_empty() || !road.objects.is_empty() {
+    if !road.objects.is_empty() || !road.structures.is_empty() {
         out.push_str("<objects>\n")
-        for i in 0..road.crosswalks.len() {
-            out.push_str("<object id=\"$i\" type=\"crosswalk\"")
-            number_out(mut out, "s", road.crosswalks[i], id)?
-            out.push_str(" t=\"0.0\" zOffset=\"0.0\"/>\n")
+        for o in road.objects {
+            object_out(mut out, o, id)?
         }
-        for i in 0..road.objects.len() {
-            object_out(mut out, road.objects[i], road.crosswalks.len() + i, id)?
+        for b in road.structures {
+            out.push_str(if b.tunnel { "<tunnel" } else { "<bridge" })
+            text_out(mut out, "id", b.id, id)?
+            text_if(mut out, "name", b.name, id)?
+            text_if(mut out, "type", b.kind, id)?
+            number_out(mut out, "s", b.s, id)?
+            number_out(mut out, "length", b.length, id)?
+            out.push_str("/>\n")
         }
         out.push_str("</objects>\n")
     }
@@ -313,7 +410,24 @@ priv fn road_out(mut out: std.bytes.Bytes, road: Road) fails { Error } {
 /// XML cannot hold, with `.Reference` on a junction that is missing or there twice; other mistakes in a document made by hand show when it is parsed.
 pub fn Document.write(doc: Document) -> str fails { Error } {
     let out = std.bytes.Bytes.new()
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OpenDRIVE>\n<header revMajor=\"1\" revMinor=\"7\"/>\n")
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OpenDRIVE>\n<header revMajor=\"1\" revMinor=\"7\"")
+    text_out(mut out, "name", doc.header.name, "")?
+    out.push_str(">")
+    if !doc.header.geo_reference.is_empty() {
+        check_text("geo_reference", doc.header.geo_reference, "")?
+        out.push_str("<geoReference>")
+        xml.escape_text(mut out, doc.header.geo_reference)
+        out.push_str("</geoReference>")
+    }
+    if doc.header.offset is .Some(offset) {
+        out.push_str("<offset")
+        number_out(mut out, "x", offset.x, "")?
+        number_out(mut out, "y", offset.y, "")?
+        number_out(mut out, "z", offset.z, "")?
+        number_out(mut out, "hdg", offset.heading, "")?
+        out.push_str("/>")
+    }
+    out.push_str("</header>\n")
     for r in doc.roads {
         road_out(mut out, r)?
     }
@@ -329,10 +443,11 @@ pub fn Document.write(doc: Document) -> str fails { Error } {
         }
         out.push_str("</controller>\n")
     }
-    // By junction: its connections, and its controllers.
+    // By junction: its connections, controllers and priorities.
     let numbers: Map<str, u64> = Map.new()
     let ways: Vec<Vec<u64>> = []
     let turns: Vec<Vec<u64>> = []
+    let firsts: Vec<Vec<u64>> = []
     for j in doc.junctions {
         if numbers.lookup(j).is_some() {
             fail bad(.Reference, "", "two junctions share the id $j")
@@ -340,6 +455,7 @@ pub fn Document.write(doc: Document) -> str fails { Error } {
         numbers.insert(j.clone(), ways.len())
         ways.push([])
         turns.push([])
+        firsts.push([])
     }
     for i in 0..doc.connections.len() {
         let .Some(n) = numbers.lookup(doc.connections[i].junction) else {
@@ -352,6 +468,12 @@ pub fn Document.write(doc: Document) -> str fails { Error } {
             fail bad(.Reference, "", "a controller names a junction that does not exist")
         }
         turns[n].push(i)
+    }
+    for i in 0..doc.priorities.len() {
+        let .Some(n) = numbers.lookup(doc.priorities[i].junction) else {
+            fail bad(.Reference, doc.priorities[i].high, "a priority names a junction that does not exist")
+        }
+        firsts[n].push(i)
     }
     for n in 0..doc.junctions.len() {
         let j = doc.junctions[n].clone()
@@ -369,6 +491,12 @@ pub fn Document.write(doc: Document) -> str fails { Error } {
                 out.push_str("<laneLink from=\"${l.0}\" to=\"${l.1}\"/>")
             }
             out.push_str("</connection>\n")
+        }
+        for k in firsts[n] {
+            out.push_str("<priority")
+            text_out(mut out, "high", doc.priorities[k].high, "")?
+            text_out(mut out, "low", doc.priorities[k].low, "")?
+            out.push_str("/>\n")
         }
         for k in turns[n] {
             out.push_str("<controller")

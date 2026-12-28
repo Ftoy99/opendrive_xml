@@ -15,8 +15,8 @@ fn shortest_slowly(map: LaneMap, from: u64, change: Option<f64>) -> Vec<f64> {
                     changed = true
                 }
             }
-            for side in [map.lanes[i].left, map.lanes[i].right] {
-                if change is .Some(metres) && side is .Some(k) && cost[i] + metres < cost[k.to_u64()] {
+            for side in [(map.lanes[i].left, map.lanes[i].change_left), (map.lanes[i].right, map.lanes[i].change_right)] {
+                if change is .Some(metres) && side.1 && side.0 is .Some(k) && cost[i] + metres < cost[k.to_u64()] {
                     cost[k.to_u64()] = cost[i] + metres
                     changed = true
                 }
@@ -57,6 +57,40 @@ test "routes are as short as the slow way's, with and without lane changes" {
                 }
             }
             assert map.route(map.lanes.len(), 0, .{}).is_none() && map.route(0, map.lanes.len(), .{}).is_none()
+        }
+    }
+}
+
+fn two_lanes(sign: str, mark: str) -> str {
+    "<lane id=\"${sign}1\" type=\"driving\"><width sOffset=\"0\" a=\"3\" b=\"0\" c=\"0\" d=\"0\"/>$mark</lane><lane id=\"${sign}2\" type=\"driving\"><width sOffset=\"0\" a=\"3\" b=\"0\" c=\"0\" d=\"0\"/><roadMark sOffset=\"0\" type=\"solid\"/></lane>"
+}
+
+test "lanes are changed where the paint lets one" {
+    // The mark on the lane further in, on either side of the road, and what it allows: towards the middle
+    // and away from it, seen from the right side, where the middle is the higher lane id.
+    let cases: [(str, bool, bool); 11] = [
+        ("", true, true), ("type=\"broken\"", true, true), ("type=\"solid\"", false, false), ("type=\"solid broken\"", true, true),
+        ("type=\"solid\" laneChange=\"both\"", true, true), ("type=\"broken\" laneChange=\"none\"", false, false),
+        ("type=\"broken\" laneChange=\"increase\"", true, false), ("type=\"broken\" laneChange=\"decrease\"", false, true),
+        // Solid but for the last 10 m, or for the last 10 cm, or for the first 5 m.
+        ("type=\"solid\"/><roadMark sOffset=\"90\" type=\"broken\"", true, true), ("type=\"solid\"/><roadMark sOffset=\"99.9\" type=\"broken\"", false, false),
+        ("type=\"none\"/><roadMark sOffset=\"5\" type=\"solid\"", true, true),
+    ]
+    for c in cases {
+        let mark = if c.0.is_empty() { "" } else { "<roadMark sOffset=\"0\" ${c.0}/>" }
+        let lanes = "<laneSection s=\"0\"><left>${two_lanes("", mark)}</left><right>${two_lanes("-", mark)}</right></laneSection>"
+        let road = deck("a", 0.0, "")
+        let text = "<OpenDRIVE>${road[0..road.find("<lanes>") ?? 0]}<lanes>$lanes</lanes></road></OpenDRIVE>"
+        let map = parse(text)?.lane_map(.{})?
+        assert map.lanes.len() == 4
+        for i in 0..4u64 {
+            let lane = map.lanes[i].clone()
+            let inner = lane.id == 1 || lane.id == -1
+            // `increase` is towards the middle on the right side and away from it on the left.
+            let (inwards, outwards) = if lane.id < 0 { (c.1, c.2) } else { (c.2, c.1) }
+            assert lane.change_left == (!inner && inwards) && lane.change_right == (inner && outwards)
+            let beside = (if inner { lane.right } else { lane.left }) ?? 99
+            assert map.route(i, beside.to_u64(), .{ change_metres: .Some(5.0) }).is_some() == (if inner { outwards } else { inwards })
         }
     }
 }

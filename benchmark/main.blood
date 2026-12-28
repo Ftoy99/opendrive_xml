@@ -5,9 +5,17 @@ namespace bench
 /// Routes looked for by `points`, and by the job `routes`.
 const ROUTES: u64 = 300
 
+fn change_name(m: opendrive_xml.RoadMark) -> str {
+    match m.change {
+        .Some(change) => match change { .Both => "both", .Increase => "increase", .Decrease => "decrease", .None => "none" },
+        .None => "?",
+    }
+}
+
 /// What `compare.py` holds against other packages, a line each:
 /// `P road s x y heading z` for the reference line, `C road s lane x y z` for the middle of a lane,
-/// `N road s x y` for the place on that road that is found from that middle, `M road section lane s kind`
+/// `B` for a signal or object with all that it has,
+/// `N road s x y` for the place on that road that is found from that middle, `M road section lane s kind change`
 /// for a road mark, `L road section lane road section lane` for the way from one driving lane to the next,
 /// `W road section lane metres` for a lane's length, and `R` with two lanes and the metres between where
 /// they start, -1 if there is no way.
@@ -34,13 +42,31 @@ fn points(doc: opendrive_xml.Document) -> str fails { opendrive_xml.Error } {
             }
             s += 2.0
         }
+        for g in road.signals {
+            if !g.reference {
+                out.push("B\tsignal\t${road.id}\t${g.id}\t${g.kind}\t${g.subtype}\t${g.name}\t${g.along}\t${g.against}\t${g.lanes.len()}\t0\t${g.s}\t${g.t}\t${g.z_offset}\t${g.heading}\t${g.pitch}\t${g.roll}\t0\t${g.width}\t${g.height}\t0\t${g.value ?? 0.0}\n")
+            }
+        }
+        for o in road.objects {
+            let sum: f64 = 0.0
+            for outline in o.outlines {
+                for c in outline.corners {
+                    sum += c.u + 2.0 * c.v + 3.0 * c.z + 4.0 * c.height
+                }
+            }
+            for again in o.repeats {
+                let (t, z) = (again.t ?? (0.0, 0.0), again.z_offset ?? (0.0, 0.0))
+                sum += again.s + 2.0 * again.length + 3.0 * again.distance + 4.0 * t.0 + 5.0 * t.1 + 6.0 * z.0 + 7.0 * z.1
+            }
+            out.push("B\tobject\t${road.id}\t${o.id}\t${o.kind}\t${o.subtype}\t${o.name}\t${o.along}\t${o.against}\t${o.repeats.len()}\t${o.outlines.len()}\t${o.s}\t${o.t}\t${o.z_offset}\t${o.heading}\t${o.pitch}\t${o.roll}\t${o.length}\t${o.width}\t${o.height}\t${o.radius}\t$sum\n")
+        }
         for section in road.sections {
             for m in section.center_marks {
-                out.push("M\t${road.id}\t${section.s}\t0\t${m.s}\t${m.kind}\n")
+                out.push("M\t${road.id}\t${section.s}\t0\t${m.s}\t${m.kind}\t${change_name(m)}\n")
             }
             for lane in section.lanes {
                 for m in lane.marks {
-                    out.push("M\t${road.id}\t${section.s}\t${lane.id}\t${m.s}\t${m.kind}\n")
+                    out.push("M\t${road.id}\t${section.s}\t${lane.id}\t${m.s}\t${m.kind}\t${change_name(m)}\n")
                 }
             }
         }
@@ -95,8 +121,8 @@ fn run(job: str, text: str) -> str fails { opendrive_xml.Error } {
         return "$ROUTES asked, $found routes"
     }
     let out = "${doc.roads.len()} roads"
-    if job == "map" {
-        let map = doc.lane_map(.{})?
+    if job == "map" || job == "lanes" {
+        let map = doc.lane_map(.{ road_edges: job == "map" })?
         out.push(", ${map.lanes.len()} lanes, ${map.road_edges.len()} edges, ${map.report.cut_lanes} cut")
     }
     out
