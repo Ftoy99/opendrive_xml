@@ -84,7 +84,8 @@ Refused: `singleSide` lane sections, roads with different `rule`s.
 | Roads, lanes per section, driving lanes | 1,000,000, 32, 2,000,000 |
 | Road length, coordinate, any number | 100 km, 50 km from the origin, 1e7 |
 | Lane width and lane offset | 50 m |
-| `b`, `c`, `d` of a `width` | above 1e7 only where the term stays within 1e7 up to the end of the record |
+| `b`, `c`, `d` of a `width` | above 1e7 only where the term stays within 1e7 up to the end of the record, never above 1e20 |
+| Widths made from borders | the same as those of a `width` |
 | Superelevation | 1 rad |
 | Road marks per lane, lines per mark | 1,000, 16; the rest are counted |
 | Turn of one arc or spiral | 100 rad |

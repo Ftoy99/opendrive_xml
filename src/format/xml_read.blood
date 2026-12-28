@@ -88,22 +88,25 @@ priv fn width_record(t: Tree, node: u64, road: str) -> Poly fails { Error } {
     }
 }
 
-/// No term of a width adds more than `MAX_NUMBER` before its record ends, unless its coefficient is
-/// no larger than that anyway.
-priv fn check_widths(road: Road) fails { Error } {
-    for i in 0..road.sections.len() {
-        let end = if i + 1 < road.sections.len() { road.sections[i + 1].s } else { road.length }
-        let length = end - road.sections[i].s
-        for lane in road.sections[i].lanes {
-            for k in 0..lane.widths.len() {
-                let w = lane.widths[k]
-                let next = if k + 1 < lane.widths.len() { std.f64.min(lane.widths[k + 1].s, length) } else { length }
-                let d = std.f64.max(next - w.s, 0.0)
-                let terms: [(str, f64, f64); 3] = [("b", w.b, d), ("c", w.c, d * d), ("d", w.d, d * d * d)]
-                for term in terms {
-                    if std.f64.abs(term.1) > MAX_NUMBER && std.f64.abs(term.1) * term.2 > MAX_NUMBER {
-                        fail too_large("width", term.0, road.id)
-                    }
+/// What the widths of a section must keep to, those made from borders too, so that `write` gives a file
+/// that `parse` takes. `b`, `c` and `d` may be above `MAX_NUMBER` only where their term stays within
+/// it up to the end of the record, and never above `MAX_WIDTH_NUMBER`.
+priv fn check_widths(section: Section, end: f64, road: str) fails { Error } {
+    let length = end - section.s
+    for lane in section.lanes {
+        for k in 0..lane.widths.len() {
+            let w = lane.widths[k]
+            let next = if k + 1 < lane.widths.len() { std.f64.min(lane.widths[k + 1].s, length) } else { length }
+            let d = std.f64.max(next - w.s, 0.0)
+            // Written so that NaN fails.
+            if !(std.f64.abs(w.a) <= MAX_NUMBER) {
+                fail too_large("width", "a", road)
+            }
+            let terms: [(str, f64, f64); 3] = [("b", w.b, d), ("c", w.c, d * d), ("d", w.d, d * d * d)]
+            for term in terms {
+                let size = std.f64.abs(term.1)
+                if !(size <= MAX_WIDTH_NUMBER) || (size > MAX_NUMBER && size * term.2 > MAX_NUMBER) {
+                    fail too_large("width", term.0, road)
                 }
             }
         }
@@ -477,8 +480,9 @@ priv fn read_road(t: Tree, node: u64, mut skipped: Map<str, u64>) -> Road fails 
     sort_records(mut road.crossfall_right)
     check_road(road)?
     for b in borders {
-        let end = if b.0 + 1 < road.sections.len() { road.sections[b.0 + 1].s } else { road.length }
+        let end = section_end(road, b.0)
         widths_from_borders(mut road.sections[b.0], end, road.offsets, b.1)
+        check_widths(road.sections[b.0], end, road.id)?
     }
     road
 }
@@ -515,7 +519,14 @@ priv fn check_road(road: Road) fails { Error } {
         }
         last = s.s
     }
-    check_widths(road)?
+    for i in 0..road.sections.len() {
+        check_widths(road.sections[i], section_end(road, i), road.id)?
+    }
+}
+
+/// Where lane section `i` of a road ends.
+priv fn section_end(road: Road, i: u64) -> f64 {
+    if i + 1 < road.sections.len() { road.sections[i + 1].s } else { road.length }
 }
 
 priv fn road_link(t: Tree, node: u64, road: str) -> RoadLink fails { Error } {
@@ -774,14 +785,18 @@ priv fn moved(p: Poly, s: f64) -> Poly {
     }
 }
 
-/// `sign` times the sum of one list and `factor` times another, record by record.
-priv fn combined(a: Vec<Poly>, b: Vec<Poly>, factor: f64, sign: f64) -> Vec<Poly> {
+/// `sign` times the sum of one list and `factor` times another, record by record. Records from `length`
+/// on, where the section ends, are left out, the first one aside.
+priv fn combined(a: Vec<Poly>, b: Vec<Poly>, factor: f64, sign: f64, length: f64) -> Vec<Poly> {
     let out: Vec<Poly> = []
     let (i, k): (u64, u64) = (0, 0)
     while i < a.len() || k < b.len() {
         let next_a = if i < a.len() { a[i].s } else { std.f64.INFINITY }
         let next_b = if k < b.len() { b[k].s } else { std.f64.INFINITY }
         let s = std.f64.min(next_a, next_b)
+        if s >= length && !out.is_empty() {
+            break
+        }
         while i < a.len() && a[i].s <= s {
             i += 1
         }
@@ -824,12 +839,12 @@ priv fn widths_from_borders(mut section: Section, end: f64, offsets: Vec<Poly>, 
             if section.lanes[i].widths.is_empty() {
                 for b in borders {
                     if b.0 == section.lanes[i].id {
-                        section.lanes[i].widths = combined(b.1, inner, -1.0, sign)
+                        section.lanes[i].widths = combined(b.1, inner, -1.0, sign, end - section.s)
                         inner = b.1.clone()
                     }
                 }
             } else {
-                inner = combined(inner, section.lanes[i].widths, sign, 1.0)
+                inner = combined(inner, section.lanes[i].widths, sign, 1.0, end - section.s)
             }
         }
     }
