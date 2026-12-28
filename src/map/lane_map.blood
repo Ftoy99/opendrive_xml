@@ -1,0 +1,301 @@
+/// The lane map: what somebody who drives on the network needs, as plain data.
+namespace opendrive_xml
+
+/// Largest distance between a sampled polyline and the road curve it stands for, in metres.
+pub const MAX_DEVIATION: f64 = 0.02
+/// Speed limit of a lane for which the file gives none, in m/s.
+pub const DEFAULT_LIMIT_MPS: f64 = 13.9
+/// Driving lanes of the whole file, one per lane section.
+pub const MAX_LANES: u64 = 2000000
+/// Coordinates further out than this lose centimetres in `f32`.
+pub const MAX_COORD: f64 = 50000.0
+/// Largest superelevation, in radians.
+pub const MAX_LEAN: f64 = 1.0
+/// Widest lane, and largest lane offset, in metres.
+pub const MAX_WIDTH: f64 = 50.0
+/// Lane boundary points computed while sampling the whole file.
+pub const MAX_POINTS: u64 = 40000000
+/// Total length of road edge before junctions are opened, in metres.
+pub const MAX_EDGE_LENGTH: f64 = 100000000.0
+/// Entries in the grid used to open road edges.
+pub const MAX_GRID: u64 = 40000000
+/// Point-against-quad tests while opening road edges.
+pub const MAX_CLIP_TESTS: u64 = 1000000000
+/// Lanes shorter than this many metres are left out, and what comes before them linked to what follows.
+pub const MIN_LANE: f64 = 1.0
+/// Links followed while doing so.
+pub const MAX_SHORT_LINKS: u64 = 10000000
+/// Walls of buildings; further buildings are counted.
+pub const MAX_WALLS: u64 = 20000
+/// Largest distance between a lane's end and the start of a successor, in metres.
+const MAX_GAP: f32 = 0.01
+
+/// In metres, in the file's own coordinates. `z` is the height.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32, pub y: f32, pub z: f32 = 0.0 }
+
+/// From (ax, ay) to (bx, by), with the height at both ends.
+@derive(Copy, Eq, Show)
+pub struct Segment { pub ax: f32, pub ay: f32, pub bx: f32, pub by: f32, pub az: f32 = 0.0, pub bz: f32 = 0.0 }
+
+/// Heading in radians, counterclockwise from the x axis.
+@derive(Copy, Eq, Show)
+pub struct Pose { pub x: f32, pub y: f32, pub heading: f32, pub z: f32 = 0.0 }
+
+/// How `Document.lane_map` works.
+@derive(Copy, Eq, Show)
+pub struct MapOptions {
+    /// Keep only the largest part in which every lane can be reached from every other, and bike lanes
+    /// that form loops. Then every lane has a successor. Fails with `Empty` if nothing is left, as for
+    /// a single road with two ends.
+    pub connected_only: bool = false
+}
+
+/// A driving lane of one lane section, or a bike lane. Other lanes are named by their position in
+/// `LaneMap.lanes`.
+@derive(Eq, Show)
+pub struct Lane {
+    /// Which lane of the document it is: positions in `Document.roads` and `Road.sections`, and the id.
+    pub road: u64
+    pub section: u64
+    pub id: i64
+    /// The centre line in driving direction, at least two points. It ends within 1 cm of where
+    /// each successor starts.
+    pub points: Vec<Point>
+    /// The mean over the lane.
+    pub width_metres: f32
+    pub limit_mps: f32
+    /// Empty where the road ends.
+    pub successors: Vec<u32>
+    /// Neighbours in the same direction, seen in driving direction.
+    pub left: Option<u32> = .None
+    pub right: Option<u32> = .None
+    pub bikes_only: bool = false
+    /// Stands at the end of the lane.
+    pub sign: Sign = .None
+}
+
+/// `metres` along the lane numbered `lane`.
+@derive(Copy, Eq, Show)
+pub struct LanePosition { pub lane: u32, pub metres: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum MarkKind {
+    /// Lights for the junction that the lanes lead to or through.
+    Signals,
+    /// A crosswalk at the first place.
+    Crossing,
+    /// Lights with no junction ahead, so for a crossing.
+    SignalCrossing,
+}
+
+/// A light or a crosswalk, and the lanes it is for.
+@derive(Eq, Show)
+pub struct Mark {
+    pub kind: MarkKind
+    pub at: Vec<LanePosition>
+    /// The number of the controller that switches the lights, if the file names one. Lights of one
+    /// group are green together; the groups of a junction take turns in ascending order.
+    pub group: Option<u32> = .None
+}
+
+@derive(Eq, Show)
+pub struct Skipped { pub what: str, pub count: u64 }
+
+@derive(Eq, Show)
+pub struct Report {
+    pub roads: u64
+    pub junctions: u64
+    /// Lanes in the map, and their total length.
+    pub lanes: u64
+    pub lane_metres: f64
+    /// Lanes left out because of `MapOptions.connected_only`.
+    pub cut_lanes: u64
+    pub cut_metres: f64
+    /// Lanes of the map that got `DEFAULT_LIMIT_MPS`.
+    pub default_limit_lanes: u64
+    /// Everything in the file that was not used, counted by kind.
+    pub skipped: Vec<Skipped>
+}
+
+/// Made by `Document.lane_map`.
+@derive(Eq, Show)
+pub struct LaneMap {
+    pub left_hand: bool
+    pub lanes: Vec<Lane> = []
+    /// The outline of the road surface, which lies on the right of each segment.
+    pub road_edges: Vec<Segment> = []
+    /// Outlines of buildings.
+    pub walls: Vec<Segment> = []
+    /// Places for parked cars.
+    pub parking: Vec<Pose> = []
+    /// Traffic lights and crosswalks.
+    pub marks: Vec<Mark> = []
+    pub report: Report
+}
+
+/// Lanes, road edges, signs, lights and parking places of the whole network.
+/// Fails with `Empty` if there is no lane to drive on.
+pub fn Document.lane_map(doc: Document, options: MapOptions) -> LaneMap fails { Error } {
+    if doc.roads.is_empty() {
+        fail bad(.Empty, "", "no roads")
+    }
+    let net = Net { pieces: [], index: [], strips: [], successors: [], points: 0 }
+    let skipped = doc.skipped.clone()
+    for r in 0..doc.roads.len() {
+        net.index.push([])
+        for si in 0..doc.roads[r].sections.len() {
+            add_section(doc.roads[r], r, si, mut net, mut skipped)?
+        }
+    }
+    add_links(doc, mut net, mut skipped)?
+    let n = net.pieces.len()
+    let short: Vec<bool> = []
+    for p in net.pieces {
+        let is_short = p.length < MIN_LANE
+        if is_short {
+            count(mut skipped, "lane shorter than MIN_LANE, joined over")
+        }
+        short.push(is_short)
+    }
+    let successors = contract(net, short)?
+    join_ends(mut net, short)
+
+    speed_signs(doc, mut net, mut skipped)
+    let component = components(successors)
+    let length = Vec.filled(n, 0.0f64)
+    let cycle = Vec.filled(n, false)
+    // Lanes for bikes are linked only to each other, so they are parts of their own.
+    let bike_part = Vec.filled(n, false)
+    for i in 0..n {
+        bike_part[component[i]] = net.pieces[i].bikes
+        if !short[i] {
+            length[component[i]] += net.pieces[i].length
+        }
+        for next in successors[i] {
+            if component[next] == component[i] {
+                cycle[component[i]] = true
+            }
+        }
+    }
+    let best = n
+    for c in 0..n {
+        if cycle[c] && !bike_part[c] && (best == n || length[c] > length[best]) {
+            best = c
+        }
+    }
+    if options.connected_only && best == n {
+        fail bad(.Empty, "", "no drivable loop: every lane ends in a dead end")
+    }
+
+    let report = Report {
+        roads: doc.roads.len(), junctions: doc.junctions.len(), lanes: 0, lane_metres: 0.0,
+        cut_lanes: 0, cut_metres: 0.0, default_limit_lanes: 0, skipped: [],
+    }
+    let new_index = Vec.filled(n, std.u32.MAX)
+    for i in 0..n {
+        if short[i] {
+            continue
+        }
+        if !options.connected_only || component[i] == best || (bike_part[component[i]] && cycle[component[i]]) {
+            new_index[i] = report.lanes.to_u32()
+            report.lanes += 1
+            report.lane_metres += net.pieces[i].length
+        } else if net.pieces[i].bikes {
+            count(mut skipped, "lane:biking")
+        } else {
+            report.cut_lanes += 1
+            report.cut_metres += net.pieces[i].length
+        }
+    }
+    if report.lanes == 0 {
+        fail bad(.Empty, "", "no lane to drive on")
+    }
+    let map = LaneMap { left_hand: doc.roads[0].left_hand, report }
+    for i in 0..n {
+        if new_index[i] == std.u32.MAX {
+            continue
+        }
+        let piece = net.pieces[i]
+        let points: Vec<Point> = []
+        for k in 0..piece.points.len() {
+            let p = piece.points[if piece.forward { k } else { piece.points.len() - 1 - k }]
+            let q = Xy.to_point(p)
+            if points.is_empty() || points[points.len() - 1] != q {
+                points.push(q)
+            }
+        }
+        let onward: Vec<u32> = []
+        for next in successors[i] {
+            // Between two parts for bikes there may be a way there and none back.
+            if !options.connected_only || component[next] == component[i] {
+                onward.push(new_index[next])
+            }
+        }
+        if piece.default_speed && !piece.bikes {
+            map.report.default_limit_lanes += 1
+        }
+        map.lanes.push(Lane {
+            road: piece.road,
+            section: piece.section,
+            id: piece.id,
+            points,
+            width_metres: piece.width.to_f32(),
+            limit_mps: piece.speed.to_f32(),
+            successors: onward,
+            left: kept(new_index, piece.left),
+            right: kept(new_index, piece.right),
+            bikes_only: piece.bikes,
+        })
+    }
+    map.marks = place_signals(doc, net, successors, new_index, mut map, mut skipped)
+    place_objects(doc, mut map, mut skipped)
+    road_edges(net, mut map)?
+    check_map(map)?
+    skipped.for_each { what, times => map.report.skipped.push(Skipped { what: what.clone(), count: times }) }
+    map
+}
+
+fn Xy.to_point(p: Xy) -> Point {
+    Point { x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32() }
+}
+
+fn Segment.between(a: Point, b: Point) -> Segment {
+    Segment { ax: a.x, ay: a.y, az: a.z, bx: b.x, by: b.y, bz: b.z }
+}
+
+/// What the comments on `Lane` promise. A file with odd shapes can get this far and break it.
+priv fn check_map(map: LaneMap) fails { Error } {
+    for i in 0..map.lanes.len() {
+        let lane: view Lane = map.lanes[i]
+        let distinct = false
+        for p in lane.points {
+            if !std.f32.is_finite(p.x + p.y + p.z) {
+                fail bad(.Geometry, "", "the built map is invalid: lane $i is not finite")
+            }
+            distinct = distinct || p != lane.points[0]
+        }
+        // Written so that NaN fails.
+        if !distinct || !(lane.width_metres > 0.0 && lane.limit_mps > 0.0) {
+            fail bad(.Geometry, "", "the built map is invalid: lane $i has no length, width or limit")
+        }
+        let end = lane.points[lane.points.len() - 1]
+        for next in lane.successors {
+            let start = map.lanes[next.to_u64()].points[0]
+            if !(std.f32.hypot(end.x - start.x, end.y - start.y) <= MAX_GAP) {
+                fail bad(.Geometry, "", "the built map is invalid: lane $i does not meet lane $next")
+            }
+        }
+    }
+    for i in 0..map.road_edges.len() + map.walls.len() {
+        let e = if i < map.road_edges.len() { map.road_edges[i] } else { map.walls[i - map.road_edges.len()] }
+        if !std.f32.is_finite(e.ax + e.ay + e.az + e.bx + e.by + e.bz) {
+            fail bad(.Geometry, "", "the built map is invalid: an edge or wall is not finite")
+        }
+    }
+    for p in map.parking {
+        if !std.f32.is_finite(p.x + p.y + p.z + p.heading) {
+            fail bad(.Geometry, "", "the built map is invalid: a parking place is not finite")
+        }
+    }
+}

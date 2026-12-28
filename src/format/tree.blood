@@ -1,0 +1,104 @@
+/// XML text to a flat element tree. Text, comments and DOCTYPE are ignored; no entity is expanded.
+namespace opendrive_xml
+
+priv struct Element {
+    name: str,
+    /// Its attributes are `attrs[from..to]` of the tree.
+    from: u64,
+    to: u64,
+    children: Vec<u64>,
+}
+
+/// Element 0 is the root.
+priv struct Tree {
+    nodes: Vec<Element>,
+    attrs: Vec<(str, str)>,
+}
+
+priv fn attribute(t: Tree, node: u64, name: str) -> Option<str> {
+    for i in t.nodes[node].from..t.nodes[node].to {
+        if t.attrs[i].0 == name {
+            return .Some(t.attrs[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// First child with this name.
+priv fn first_child(t: Tree, node: u64, name: str) -> Option<u64> {
+    for c in t.nodes[node].children {
+        if t.nodes[c].name == name {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn parse_tree(text: str) -> Tree fails { Error } {
+    if text.len() > MAX_BYTES {
+        fail bad(.Limit, "", "file larger than MAX_BYTES")
+    }
+    let scanner = xml.Scanner.with_options(.{ max_token_bytes: 1048576, max_attributes: MAX_ATTRIBUTES })
+    let bytes = std.bytes.of_str(text)
+    let skip: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    scanner.push(bytes.view_of()[skip..bytes.len()])
+    scanner.finish()
+    let tree = Tree { nodes: [], attrs: [] }
+    let open: Vec<u64> = []
+    while true {
+        let step = try { scanner.next()? } catch {
+            e => fail bad(.Syntax, "", "$e")
+        }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore | .Eof => break,
+        }
+        let buf = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if tree.nodes.len() >= MAX_ELEMENTS || open.len() >= MAX_DEPTH {
+                    fail bad(.Limit, "", "more than MAX_ELEMENTS elements or MAX_DEPTH levels")
+                }
+                let index = tree.nodes.len()
+                if open.is_empty() {
+                    if index != 0 {
+                        fail bad(.Syntax, "", "more than one root element")
+                    }
+                } else {
+                    tree.nodes[open[open.len() - 1]].children.push(index)
+                }
+                let from = tree.attrs.len()
+                let all = token.attrs(buf)
+                while all.next(buf) is .Some(a) {
+                    tree.attrs.push((utf8(a.qualified(buf))?, a.value(buf)))
+                }
+                tree.nodes.push(Element { name: utf8(token.qualified(buf))?, from, to: tree.attrs.len(), children: [] })
+                if token.kind is .StartTag {
+                    open.push(index)
+                }
+            },
+            .EndTag => {
+                let top = open.pop() ?? std.u64.MAX
+                if top == std.u64.MAX || tree.nodes[top].name != utf8(token.qualified(buf))? {
+                    fail bad(.Syntax, "", "end tag does not match")
+                }
+            },
+            .Text | .Cdata => {
+                if open.is_empty() && !utf8(token.content(buf))?.trim().is_empty() {
+                    fail bad(.Syntax, "", "text outside the root element")
+                }
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+    }
+    if !open.is_empty() || tree.nodes.is_empty() {
+        fail bad(.Syntax, "", "file ends inside an element or has none")
+    }
+    tree
+}
+
+priv fn utf8(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail bad(.Syntax, "", "invalid UTF-8")
+    }
+}

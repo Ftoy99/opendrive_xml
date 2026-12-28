@@ -1,0 +1,58 @@
+namespace opendrive_xml
+
+// The example and the recipes of README.md, kept working. A user writes `opendrive_xml.` before each name.
+test "the README" {
+    provide { std.sys.Host } {
+        let doc = parse(std.sys.Fs.read_text("examples/town.xodr")?)?
+        let road = doc.roads[0].clone()
+        let p = road.pose_at(100.0, 2.0)
+        assert "road ${road.id}: ${std.f64.round(p.x)}, ${std.f64.round(p.y)}" == "road a: 88.0, 28.0"
+        let map = doc.lane_map(MapOptions {})?
+        let links: u64 = 0
+        for lane in map.lanes {
+            links += lane.successors.len()
+        }
+        assert "${map.lanes.len()} lanes, $links links" == "16 lanes, 24 links"
+
+        let s = 10.0
+        let borders = road.borders_at(s)
+        let lanes = road.sections[road.section_at(s)].lanes.clone()
+        for i in 0..lanes.len() {
+            let middle = road.pose_at(s, 0.5 * (borders[i] + borders[i + 1]))
+            // The road starts at (12, 0), heading east; its left lane is the first.
+            assert close(middle.x, 22.0, 1.0e-9) && close(middle.y, if lanes[i].id > 0 { 1.75 } else { -1.75 }, 1.0e-9)
+        }
+
+        let connected = doc.lane_map(MapOptions { connected_only: true })?
+        for lane in connected.lanes {
+            assert !lane.successors.is_empty()
+        }
+        let lane = map.lanes[0].clone()
+        assert doc.roads[lane.road].id == "a" && doc.roads[lane.road].sections[lane.section].lanes.len() == 2 && (lane.id == 1 || lane.id == -1)
+        let lights: u64 = 0
+        for mark in map.marks {
+            if mark.kind == .Signals {
+                for place in mark.at {
+                    assert place.lane.to_u64() < map.lanes.len() && mark.group is .Some(_)
+                    lights += 1
+                }
+            }
+        }
+        assert lights > 0
+
+        let index = doc.road_index()?
+        let places = index.near(doc, 22.0, 1.75, 30.0)
+        assert places[0].road == 0 && places[0].lane == .Some(1) && close(places[0].s, s, 1.0e-6) && places[0].z == 0.0
+        let (from, to) = (0u64, map.lanes[0].successors[0].to_u64())
+        let .Some(route) = map.route(from, to, RouteOptions {}) else {
+            std.test.fail_msg("no route to a successor")
+            return
+        }
+        assert route.lanes == [0, to.to_u32()]
+        let wider = map.route(from, to, RouteOptions { change_metres: .Some(50.0) })
+        assert wider == .Some(route)
+        doc.roads[0].sections[0].lanes[0].limit_mps = .Some(8.0)
+        let text = doc.write()?
+        assert parse(text)?.roads == doc.roads
+    }
+}

@@ -1,0 +1,86 @@
+namespace opendrive_xml
+
+/// The smallest distance from (x, y) to the road's reference line, by trying every 5 cm.
+fn nearest_slowly(road: Road, x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    let n = (road.length / 0.05).to_u64() + 1
+    for k in 0..=n {
+        let p = road.pose_at(road.length * k.to_f64() / n.to_f64(), 0.0)
+        best = std.f64.min(best, std.f64.hypot(p.x - x, p.y - y))
+    }
+    best
+}
+
+test "random points find the roads that a slow search finds" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        for name in ["circuit", "circuit_lht", "junction", "lights", "sections", "twolane"] {
+            let doc = parse(load("$name.xodr")?)?
+            let index = doc.road_index()?
+            for _ in 0..6 {
+                let r = rng.range_u64(0, doc.roads.len())
+                let near_by = doc.roads[r].pose_at(rng.range_f64(0.0, doc.roads[r].length), rng.range_f64(-30.0, 30.0))
+                let reach = rng.range_f64(5.0, 40.0)
+                let places = index.near(doc, near_by.x, near_by.y, reach)
+                let last: f64 = 0.0
+                for p in places {
+                    assert p.distance >= last
+                    last = p.distance
+                    let road = doc.roads[p.road].clone()
+                    // It is the nearest place, and `s`, `t` lead back to the point if it is beside the road.
+                    let center = road.pose_at(p.s, 0.0)
+                    let far = std.f64.hypot(center.x - near_by.x, center.y - near_by.y)
+                    let slow = nearest_slowly(road, near_by.x, near_by.y)
+                    assert far <= slow + 1.0e-9 && far >= slow - 0.03
+                    let back = road.pose_at(p.s, p.t)
+                    if p.s > 0.001 && p.s < road.length - 0.001 && close(far, std.f64.abs(p.t), 1.0e-6) {
+                        assert std.f64.hypot(back.x - near_by.x, back.y - near_by.y) < 1.0e-6
+                    }
+                }
+                for k in 0..doc.roads.len() {
+                    let slow = nearest_slowly(doc.roads[k], near_by.x, near_by.y)
+                    let found = for p in places {
+                        if p.road == k { break true }
+                    } else { false }
+                    if slow < reach - 0.03 { assert found }
+                    if slow > reach + 0.03 { assert !found }
+                }
+            }
+        }
+    }
+}
+
+test "lanes, distances and heights of places" {
+    let doc = parse("<OpenDRIVE>${deck("a", 0.0, "")}${deck("b", 0.5 * std.f64.PI, elevation(6.0, 0.1))}</OpenDRIVE>")?
+    let index = doc.road_index()?
+    // On the crossing: on both roads, one above the other.
+    let both = index.near(doc, 1.0, -2.0, 20.0)
+    assert both.len() == 2 && both[0].distance == 0.0 && both[1].distance == 0.0
+    let (b, a) = (both[0], both[1])
+    assert a.road == 0 && a.lane == .Some(-1) && close(a.s, 51.0, 1.0e-9) && close(a.t, -2.0, 1.0e-9) && close(a.z, 0.0, 1.0e-9)
+    assert b.road == 1 && b.lane == .Some(-1) && close(b.s, 48.0, 1.0e-9) && close(b.t, -1.0, 1.0e-9) && close(b.z, 10.8, 1.0e-9)
+    // Beside the road, past its end, and too far away.
+    let beside = index.near(doc, 30.0, 5.5, 10.0)
+    assert beside.len() == 1 && beside[0].lane.is_none() && close(beside[0].distance, 2.0, 1.0e-9)
+    let past = index.near(doc, 53.0, 1.0, 10.0)
+    assert past.len() == 1 && past[0].s == 100.0 && past[0].lane.is_none() && close(past[0].distance, 3.0, 1.0e-9)
+    assert index.near(doc, 30.0, 20.0, 10.0).is_empty()
+    // All roads, however far, and nonsense.
+    assert index.near(doc, 90000.0, 90000.0, 1.0e6).len() == 2
+    for bad_one in [std.f64.NAN, std.f64.INFINITY, 1.0e300] {
+        assert index.near(doc, bad_one, 0.0, 10.0).is_empty() && index.near(doc, 0.0, 0.0, -bad_one).is_empty()
+    }
+}
+
+test "places on a road that leans and climbs" {
+    let lean = "<lateralProfile><superelevation s=\"0\" a=\"0.3\" b=\"0.001\" c=\"0\" d=\"0\"/></lateralProfile>"
+    let doc = parse("<OpenDRIVE>${deck("a", 0.7, "${elevation(1.0, 0.1)}$lean")}</OpenDRIVE>")?
+    let index = doc.road_index()?
+    for t in [-3.0f64, -1.0, 0.0, 2.0, 3.4] {
+        for s in [5.0f64, 33.0, 80.0] {
+            let p = doc.roads[0].pose_at(s, t)
+            let place = index.near(doc, p.x, p.y, 10.0)[0]
+            assert close(place.s, s, 1.0e-6) && close(place.t, t, 1.0e-6) && close(place.z, p.z, 1.0e-6)
+        }
+    }
+}

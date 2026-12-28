@@ -1,0 +1,31 @@
+name: test
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        blood: ["0.0.24", "0.0.25"] # Keep in step with the table in README.md.
+    uses: ./.github/workflows/check.yml
+    with:
+      blood: ${{ matrix.blood }}
+  # The one check that master requires, so that the list of versions above can change freely.
+  passed:
+    name: tests passed
+    needs: blood
+    if: always() # A skipped check would count as passed.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.blood.result }}
+        run: test "$RESULT" = success

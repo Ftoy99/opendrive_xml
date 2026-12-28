@@ -1,0 +1,76 @@
+namespace opendrive_xml
+
+/// A straight road 100 m long through (0, 0) with one lane on either side.
+fn deck(id: str, hdg: f64, profile: str) -> str {
+    let (sin, cos) = std.f64.sin_cos(hdg)
+    let lanes = "<laneSection s=\"0\"><left>${ONE_LANE.replace("-1", "1")}</left><right>$ONE_LANE</right></laneSection>"
+    "<road id=\"$id\" length=\"100\"><planView><geometry s=\"0\" x=\"${-50.0 * cos}\" y=\"${-50.0 * sin}\" hdg=\"$hdg\" length=\"100\"><line/></geometry></planView>$profile<lanes>$lanes</lanes></road>"
+}
+
+fn elevation(a: f64, b: f64) -> str {
+    "<elevationProfile><elevation s=\"0\" a=\"$a\" b=\"$b\" c=\"0\" d=\"0\"/></elevationProfile>"
+}
+
+test "height, slope and lean of a road" {
+    let lean = "<lateralProfile><superelevation s=\"0\" a=\"0\" b=\"0\" c=\"0\" d=\"0\"/><superelevation s=\"50\" a=\"0.1\" b=\"0\" c=\"0\" d=\"0\"/><shape s=\"0\" t=\"0\" a=\"0\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
+    let doc = parse("<OpenDRIVE>${deck("a", 0.0, "${elevation(2.0, 0.0)}$lean")}${deck("b", 0.0, elevation(2.0, 0.05))}${deck("c", 0.0, "${elevation(2.0, 0.05)}$lean")}</OpenDRIVE>")?
+    assert doc.skipped.lookup("shape") == .Some(3) || doc.skipped.lookup("shape") == .Some(2)
+    assert doc.skipped.lookup("elevation").is_none() && doc.skipped.lookup("superelevation").is_none()
+    // Level first, then the left side is higher.
+    let p = doc.roads[0].pose_at(20.0, 3.0)
+    assert close(p.z, 2.0, 1.0e-12) && p.roll == 0.0 && close(p.y, 3.0, 1.0e-12)
+    let q = doc.roads[0].pose_at(60.0, 3.0)
+    assert close(q.z, 2.0 + 3.0 * std.f64.sin(0.1), 1.0e-12) && close(q.y, 3.0 * std.f64.cos(0.1), 1.0e-12) && close(q.x, 10.0, 1.0e-12)
+    assert q.roll == 0.1 && doc.roads[0].pose_at(60.0, -3.0).z < 2.0
+    let uphill = doc.roads[1].pose_at(60.0, 3.0)
+    assert close(uphill.z, 5.0, 1.0e-12) && close(uphill.pitch, std.f64.atan(0.05), 1.0e-12) && close(uphill.x, 10.0, 1.0e-12)
+    // Both: `t` stays at a right angle to the way uphill, and has its full length.
+    let (m, r) = (doc.roads[2].pose_at(60.0, 0.0), doc.roads[2].pose_at(60.0, 3.0))
+    let (dx, dy, dz) = (r.x - m.x, r.y - m.y, r.z - m.z)
+    assert close(dx + 0.05 * dz, 0.0, 1.0e-12) && close(std.f64.sqrt(dx * dx + dy * dy + dz * dz), 3.0, 1.0e-12) && dz > 0.0
+}
+
+test "lanes and edges have the height of the road" {
+    let doc = parse("<OpenDRIVE>${deck("a", 0.0, elevation(2.0, 0.05))}</OpenDRIVE>")?
+    let map = doc.lane_map(.{})?
+    for lane in map.lanes {
+        for p in lane.points {
+            assert std.f32.abs(p.z - (2.0 + 0.05 * (p.x + 50.0))) < 0.001
+        }
+    }
+    for e in map.road_edges {
+        assert std.f32.abs(e.az - (2.0 + 0.05 * (e.ax + 50.0))) < 0.001 && std.f32.abs(e.bz - (2.0 + 0.05 * (e.bx + 50.0))) < 0.001
+    }
+    // A hill of 5 m on a straight road: the lane follows it to 2 cm, so it needs more points.
+    let hill = "<elevationProfile><elevation s=\"0\" a=\"0\" b=\"0.2\" c=\"-0.002\" d=\"0\"/></elevationProfile>"
+    let over = parse("<OpenDRIVE>${deck("a", 0.0, hill)}</OpenDRIVE>")?.lane_map(.{})?
+    assert over.lanes[0].points.len() > map.lanes[0].points.len()
+    for lane in over.lanes {
+        for k in 1..lane.points.len() {
+            let (a, b) = (lane.points[k - 1], lane.points[k])
+            let s = 0.5 * (a.x + b.x) + 50.0
+            assert std.f32.abs(0.5 * (a.z + b.z) - (0.2 * s - 0.002 * s * s)) < 0.021
+        }
+    }
+}
+
+test "a bridge leaves the edges of the road below, a crossing opens them" {
+    let up = 0.5 * std.f64.PI
+    for z in [0.0f64, 1.0, 6.0, -6.0] {
+        let map = parse("<OpenDRIVE>${deck("a", 0.0, "")}${deck("b", up, elevation(z, 0.0))}</OpenDRIVE>")?.lane_map(.{})?
+        let edges: u64 = if std.f64.abs(z) > 5.0 { 1 } else { 0 }
+        for side in [3.5f64, -3.5] {
+            // The side of the road below, and that of the one above.
+            assert edges_between(map, Xy { x: 1.0, y: side - 0.2 }, Xy { x: 1.0, y: side + 0.2 }) == edges
+            assert edges_between(map, Xy { x: side - 0.2, y: 1.0 }, Xy { x: side + 0.2, y: 1.0 }) == edges
+            assert edges_between(map, Xy { x: 13.0, y: side - 0.2 }, Xy { x: 13.0, y: side + 0.2 }) == 1
+        }
+    }
+}
+
+test "impossible heights are refused" {
+    let lean = "<lateralProfile><superelevation s=\"0\" a=\"1.5\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>"
+    for bad_one in [lean, elevation(60000.0, 0.0)] {
+        assert error_kind("<OpenDRIVE>${deck("a", 0.0, bad_one)}</OpenDRIVE>") == .Some(.Geometry)
+    }
+}

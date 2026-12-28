@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Two lanes all round; junction 100 goes straight on or swaps lanes. -->
+<OpenDRIVE>
+  <header revMajor="1" revMinor="6"/>
+  <road id="1" junction="-1" length="40" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="2" contactPoint="end"/>
+      <successor elementType="junction" elementId="100"/>
+    </link>
+    <planView>
+      <geometry s="0" x="0" y="0" hdg="0" length="40"><line/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="2" type="driving">
+            <link><predecessor id="2"/><successor id="2"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <road id="2" junction="-1" length="205.663706144" rule="LHT">
+    <link>
+      <predecessor elementType="junction" elementId="100"/>
+      <successor elementType="road" elementId="1" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="80" y="0" hdg="0" length="62.831853072"><arc curvature="-0.05"/></geometry>
+      <geometry s="62.831853072" x="80" y="-40" hdg="-3.141592654" length="80"><line/></geometry>
+      <geometry s="142.831853072" x="0" y="-40" hdg="-3.141592654" length="62.831853072"><arc curvature="-0.05"/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="2" type="driving">
+            <link><predecessor id="2"/><successor id="2"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <road id="10" junction="100" length="40" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="40" y="0" hdg="0" length="40"><line/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <road id="11" junction="100" length="40" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="40" y="3.5" hdg="0" length="40"><line/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="2"/><successor id="2"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <road id="12" junction="100" length="40" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="40" y="0" hdg="0" length="40"><paramPoly3 aU="0" bU="40" cU="0" dU="0" aV="0" bV="0" cV="10.5" dV="-7" pRange="normalized"/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="2"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <road id="13" junction="100" length="40" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="2" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="40" y="3.5" hdg="0" length="40"><paramPoly3 aU="0" bU="40" cU="0" dU="0" aV="0" bV="0" cV="-10.5" dV="7" pRange="normalized"/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="2"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+      </laneSection>
+    </lanes>
+  </road>
+  <junction id="100" name="j100">
+    <connection id="0" incomingRoad="1" connectingRoad="10" contactPoint="start">
+      <laneLink from="1" to="1"/>
+    </connection>
+    <connection id="1" incomingRoad="1" connectingRoad="11" contactPoint="start">
+      <laneLink from="2" to="1"/>
+    </connection>
+    <connection id="2" incomingRoad="1" connectingRoad="12" contactPoint="start">
+      <laneLink from="1" to="1"/>
+    </connection>
+    <connection id="3" incomingRoad="1" connectingRoad="13" contactPoint="start">
+      <laneLink from="2" to="1"/>
+    </connection>
+  </junction>
+</OpenDRIVE>

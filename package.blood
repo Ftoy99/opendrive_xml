@@ -1,0 +1,10 @@
+/// Work with ASAM OpenDRIVE maps: read .xodr, follow its roads, and build lanes with links,
+/// road edges, signs, lights and parking places. No access to files or network. MIT license.
+Package {
+    name: "opendrive_xml"
+    version: "0.1.0"
+    caps: []
+    // Tests read the maps in tests/data/.
+    test_caps: [.Fs]
+    deps: [Dep { name: "xml", source: .Blood }]
+}

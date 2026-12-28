@@ -1,0 +1,474 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Crossroads with lights under four controllers, a stop sign, a crossing with lights and one without. -->
+<OpenDRIVE>
+ <road id="a" rule="LHT" length="316.68583470577033">
+  <link>
+   <predecessor elementType="junction" elementId="100"/>
+   <successor elementType="junction" elementId="100"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="12.0" y="-0.0" hdg="-0.0" length="63.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="63.0" x="75.0" y="-0.0" hdg="-0.0" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="86.56194490192345" x="90.0" y="-14.999999999999996" hdg="-1.5707963267948963" length="60.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="146.56194490192345" x="90.00000000000001" y="-75.0" hdg="-1.5707963267948963" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="170.1238898038469" x="75.00000000000001" y="-90.0" hdg="-3.1415926535897927" length="60.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="230.1238898038469" x="15.000000000000014" y="-90.00000000000003" hdg="-3.1415926535897927" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="253.68583470577036" x="5.712546368730036e-15" y="-75.00000000000004" hdg="-4.712388980384689" length="63.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right>
+     <lane id="-1" type="driving">
+      <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </right>
+   </laneSection>
+  </lanes>
+  <signals>
+   <signal id="1" type="1000001" dynamic="yes" s="311.68583470577033" t="-4" orientation="+"/>
+  </signals>
+  <signals>
+   <signal id="2" type="1000001" dynamic="yes" s="5.0" t="-4" orientation="-"/>
+  </signals>
+  <signals>
+   <signal id="5" type="206" dynamic="yes" s="312.68583470577033" t="-4" orientation="+"/>
+  </signals>
+  <signals>
+   <signal id="6" type="1000001" dynamic="yes" s="116.0" t="-4" orientation="+"/>
+  </signals>
+  <objects>
+   <object id="1" type="crosswalk" s="118.0" t="0"/>
+  </objects>
+ </road>
+ <road id="b" rule="LHT" length="316.68583470577033">
+  <link>
+   <predecessor elementType="junction" elementId="100"/>
+   <successor elementType="junction" elementId="100"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="-12.0" y="-0.0" hdg="-3.141592653589793" length="63.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="63.0" x="-75.0" y="-7.715274834628325e-15" hdg="-3.141592653589793" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="86.56194490192345" x="-90.0" y="14.999999999999988" hdg="-4.71238898038469" length="60.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="146.56194490192345" x="-90.00000000000001" y="74.99999999999999" hdg="-4.71238898038469" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="170.1238898038469" x="-75.00000000000001" y="89.99999999999999" hdg="-6.283185307179586" length="60.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+   <geometry s="230.1238898038469" x="-15.000000000000014" y="90.0" hdg="-6.283185307179586" length="23.561944901923447">
+    <arc curvature="-0.06666666666666667"/>
+   </geometry>
+   <geometry s="253.68583470577036" x="-1.0536914317759946e-14" y="75.0" hdg="-7.853981633974483" length="63.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right>
+     <lane id="-1" type="driving">
+      <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </right>
+   </laneSection>
+  </lanes>
+  <signals>
+   <signal id="3" type="1000001" dynamic="yes" s="0.0" t="-4" orientation="none">
+    <validity fromLane="-1" toLane="-1"/>
+   </signal>
+  </signals>
+  <objects>
+   <object id="1" type="crosswalk" s="118.0" t="0"/>
+  </objects>
+ </road>
+ <road id="nw" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="end"/>
+   <successor elementType="road" elementId="b" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="-12.0" hdg="1.5707963267948966" length="18.84955592153876">
+    <arc curvature="0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="ns" rule="LHT" length="24.0">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="end"/>
+   <successor elementType="road" elementId="b" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="-12.0" hdg="1.5707963267948966" length="24.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="ne" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="end"/>
+   <successor elementType="road" elementId="a" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="-12.0" hdg="1.5707963267948966" length="18.84955592153876">
+    <arc curvature="-0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="ws" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="start"/>
+   <successor elementType="road" elementId="b" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="-12.0" y="-0.0" hdg="-0.0" length="18.84955592153876">
+    <arc curvature="0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="we" rule="LHT" length="24.0">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="start"/>
+   <successor elementType="road" elementId="a" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="-12.0" y="-0.0" hdg="-0.0" length="24.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="wn" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="start"/>
+   <successor elementType="road" elementId="a" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="-12.0" y="-0.0" hdg="-0.0" length="18.84955592153876">
+    <arc curvature="-0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="se" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="end"/>
+   <successor elementType="road" elementId="a" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="12.0" hdg="-1.5707963267948966" length="18.84955592153876">
+    <arc curvature="0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+  <signals>
+   <signalReference id="4" s="0" t="0" orientation="+"/>
+  </signals>
+ </road>
+ <road id="sn" rule="LHT" length="24.0">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="end"/>
+   <successor elementType="road" elementId="a" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="12.0" hdg="-1.5707963267948966" length="24.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+  <signals>
+   <signalReference id="4" s="0" t="0" orientation="+"/>
+  </signals>
+ </road>
+ <road id="sw" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="b" contactPoint="end"/>
+   <successor elementType="road" elementId="b" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="0.0" y="12.0" hdg="-1.5707963267948966" length="18.84955592153876">
+    <arc curvature="-0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+  <signals>
+   <signal id="4" type="1000011" dynamic="yes" s="0.0" t="-4" orientation="+">
+    <validity fromLane="1" toLane="1"/>
+   </signal>
+  </signals>
+ </road>
+ <road id="en" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="start"/>
+   <successor elementType="road" elementId="a" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="12.0" y="-0.0" hdg="-3.141592653589793" length="18.84955592153876">
+    <arc curvature="0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="ew" rule="LHT" length="24.0">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="start"/>
+   <successor elementType="road" elementId="b" contactPoint="start"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="12.0" y="-0.0" hdg="-3.141592653589793" length="24.0">
+    <arc curvature="-0.0"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <road id="es" rule="LHT" length="18.84955592153876">
+  <link>
+   <predecessor elementType="road" elementId="a" contactPoint="start"/>
+   <successor elementType="road" elementId="b" contactPoint="end"/>
+  </link>
+  <planView>
+   <geometry s="0.0" x="12.0" y="-0.0" hdg="-3.141592653589793" length="18.84955592153876">
+    <arc curvature="-0.08333333333333333"/>
+   </geometry>
+  </planView>
+  <lanes>
+   <laneSection s="0.0">
+    <left>
+     <lane id="1" type="driving">
+      <link>
+       <predecessor id="-1"/>
+       <successor id="-1"/>
+      </link>
+      <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+     </lane>
+    </left>
+    <right/>
+   </laneSection>
+  </lanes>
+ </road>
+ <junction id="100">
+  <connection id="nw" incomingRoad="a" connectingRoad="nw" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="ns" incomingRoad="a" connectingRoad="ns" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="ne" incomingRoad="a" connectingRoad="ne" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="ws" incomingRoad="b" connectingRoad="ws" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+  <connection id="we" incomingRoad="b" connectingRoad="we" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+  <connection id="wn" incomingRoad="b" connectingRoad="wn" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+  <connection id="se" incomingRoad="b" connectingRoad="se" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="sn" incomingRoad="b" connectingRoad="sn" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="sw" incomingRoad="b" connectingRoad="sw" contactPoint="start">
+   <laneLink from="1" to="1"/>
+  </connection>
+  <connection id="en" incomingRoad="a" connectingRoad="en" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+  <connection id="ew" incomingRoad="a" connectingRoad="ew" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+  <connection id="es" incomingRoad="a" connectingRoad="es" contactPoint="start">
+   <laneLink from="-1" to="1"/>
+  </connection>
+ </junction>
+ <controller id="c1" sequence="2">
+  <control signalId="1"/>
+ </controller>
+ <controller id="c2" sequence="4">
+  <control signalId="2"/>
+ </controller>
+ <controller id="c3" sequence="3">
+  <control signalId="3"/>
+ </controller>
+ <controller id="c4" sequence="1">
+  <control signalId="4"/>
+ </controller>
+</OpenDRIVE>

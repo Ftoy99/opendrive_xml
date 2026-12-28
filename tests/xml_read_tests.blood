@@ -1,0 +1,147 @@
+namespace opendrive_xml
+
+test "each kind of bad file gives its own error" {
+    provide { std.sys.Host } {
+        let cases: [(str, ErrorKind, str, i64); 11] = [
+            ("bad_xml.xodr", .Syntax, "", 0),
+            ("bad_document.xodr", .Document, "", 0),
+            ("bad_missing.xodr", .Missing, "1", -1),
+            ("bad_value.xodr", .BadValue, "1", 0),
+            ("bad_limit.xodr", .Limit, "1", 0),
+            ("bad_reference.xodr", .Reference, "1", 7),
+            ("bad_mixed_rule.xodr", .MixedRule, "2", 0),
+            ("bad_geometry.xodr", .Geometry, "1", 0),
+            ("bad_jump.xodr", .Geometry, "1", 0),
+            ("bad_unsupported.xodr", .Unsupported, "1", 0),
+            ("bad_empty.xodr", .Empty, "", 0),
+        ]
+        for c in cases {
+            let text = load(c.0)?
+            match try import(text) {
+                .Ok(_) => std.test.fail_msg("${c.0} was accepted"),
+                .Err(e) => {
+                    if e.kind != c.1 || e.road != c.2 || e.lane != (if c.1 == .Reference { -7 } else { c.3 }) {
+                        std.test.fail_msg("${c.0}: $e")
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn error_kind(text: str) -> Option<ErrorKind> {
+    match try import(text) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.kind),
+    }
+}
+
+/// Replaces, deletes or repeats a few stretches of a file.
+fn mutate(text: str, mut rng: std.rand.Rng, times: u64) -> str {
+    let pieces: [str; 12] = ["9999999", "-", "0", "nan", "1e308", "\"", "<", "/>", "<road>", "-1", ".5", " "]
+    let mutated = text.clone()
+    for _ in 0..times {
+        let n = mutated.len()
+        let from = rng.range_u64(0, n)
+        let to = std.num.min(n, from + rng.range_u64(1, 12))
+        let next = ""
+        next.push(mutated[0..from])
+        match rng.range_u64(0, 4) {
+            0 => next.push(pieces[rng.range_u64(0, 12)]),
+            1 => {},
+            2 => {
+                next.push(mutated[from..to])
+                next.push(mutated[from..to])
+            },
+            _ => {
+                next.push(pieces[rng.range_u64(0, 12)])
+                next.push(mutated[from..to])
+            },
+        }
+        next.push(mutated[to..n])
+        mutated = next
+    }
+    mutated
+}
+
+test "mutated files never trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let files: [str; 4] = ["junction.xodr", "twolane_lht.xodr", "sections.xodr", "circuit.xodr"]
+        let rng = std.rand.seeded(seed)
+        for round in 0..24 {
+            let text = load(files[round % 4])?
+            let mutated = mutate(text, mut rng, 1 + round % 3)
+            match try import(mutated) {
+                .Ok(out) => assert out.lanes.len() > 0,
+                .Err(e) => assert !e.what.is_empty(),
+            }
+            // Nor does anything that a document offers.
+            let .Ok(doc) = try parse(mutated) else { continue }
+            let _ = try doc.write()
+            let .Ok(index) = try doc.road_index() else { continue }
+            for _ in 0..4 {
+                let _ = index.near(doc, rng.range_f64(-200.0, 200.0), rng.range_f64(-200.0, 200.0), 50.0)
+            }
+        }
+    }
+}
+
+test "everything a file says is in the document" {
+    provide { std.sys.Host } {
+        let doc = parse(load("lights.xodr")?)?
+        assert doc.roads.len() == 14 && doc.junctions == ["100"] && doc.connections.len() == 12 && doc.controllers.len() == 4
+        let a = doc.roads[0].clone()
+        assert a.id == "a" && !a.left_hand && a.geometry.len() == 7 && close(a.length, 316.685834, 1.0e-6)
+        assert a.predecessor == .Some(RoadLink { junction: true, id: "100", at_end: false })
+        assert a.sections.len() == 1 && a.sections[0].left == 1
+        // Left lanes come first.
+        let lane = a.sections[0].lanes[0].clone()
+        assert lane.id == 1 && lane.kind == "driving" && lane.widths == [Poly { s: 0.0, a: 3.5, b: 0.0, c: 0.0, d: 0.0 }]
+        let c = doc.connections[0].clone()
+        assert c.junction == "100" && !c.at_end && c.links.len() == 1
+        let from_file = parse(load("sections_lht.xodr")?)?
+        assert from_file.roads[0].left_hand && from_file.roads[0].sections.len() == 3 && from_file.roads[0].offsets.len() > 0
+    }
+}
+
+/// A road of one lane with `extra` in the road, `lane` in its lane.
+fn one_road(extra: str, lane: str) -> str {
+    "<OpenDRIVE><road id=\"7\" length=\"10\">$extra<planView><geometry s=\"0\" x=\"0\" y=\"0\" hdg=\"0\" length=\"10\"><line/></geometry></planView><lanes><laneSection s=\"0\"><right><lane id=\"-1\" type=\"driving\"><width sOffset=\"0\" a=\"3\" b=\"0\" c=\"0\" d=\"0\"/>$lane</lane></right></laneSection></lanes></road></OpenDRIVE>"
+}
+
+test "speed limits in each unit, the lowest of a lane, and none" {
+    let doc = parse(one_road("<type s=\"0\" type=\"town\"><speed max=\"no limit\"/></type><type s=\"5\" type=\"town\"><speed max=\"36\" unit=\"km/h\"/></type>",
+        "<speed sOffset=\"0\" max=\"50\" unit=\"mph\"/><speed sOffset=\"5\" max=\"20\"/>"))?
+    assert doc.roads[0].speeds[0].limit_mps == .None && close(doc.roads[0].speeds[1].limit_mps ?? 0.0, 10.0, 1.0e-9)
+    assert close(doc.roads[0].sections[0].lanes[0].limit_mps ?? 0.0, 20.0, 1.0e-9)
+    let wrong: [str; 4] = ["<speed max=\"50\" unit=\"knots\"/>", "<speed max=\"0\"/>", "<speed max=\"fast\"/>", "<speed/>"]
+    let kinds: [ErrorKind; 4] = [.BadValue, .BadValue, .BadValue, .Missing]
+    for i in 0..4 {
+        match try parse(one_road("", wrong[i])) {
+            .Ok(_) => std.test.fail_msg("${wrong[i]} was accepted"),
+            .Err(e) => assert e.kind == kinds[i] && e.road == "7",
+        }
+    }
+}
+
+test "a byte order mark, comments, a declaration and CDATA do no harm" {
+    let plain = parse(one_road("", ""))?
+    let odd = parse("\u{FEFF}<?xml version=\"1.0\"?><!-- <road> -->${one_road("<userData><![CDATA[ <road/> ]]></userData>", "<!-- lane -->")}\n")?
+    assert odd.roads == plain.roads && odd.skipped.lookup("userData") == .Some(1)
+}
+
+test "limits on lanes, levels and attributes" {
+    let attributes = ""
+    for i in 0..MAX_ATTRIBUTES + 1 {
+        attributes.push(" a$i=\"1\"")
+    }
+    assert (try parse("<OpenDRIVE$attributes/>")).is_err()
+    let deep = "<OpenDRIVE>"
+    for _ in 0..MAX_DEPTH {
+        deep.push("<a>")
+    }
+    match try parse(deep) {
+        .Ok(_) => std.test.fail_msg("too deep, yet accepted"),
+        .Err(e) => assert e.kind == .Limit,
+    }
+}

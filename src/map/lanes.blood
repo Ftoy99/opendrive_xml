@@ -1,0 +1,839 @@
+/// Roads to driving lanes: sampled centre lines, neighbours and links.
+namespace opendrive_xml
+const CHUNK: f64 = 10.0
+/// A record starting this close to the end of a lane section belongs to the next one: files
+/// round positions, and give the same one in several elements.
+const RECORD_SLACK: f64 = 0.002
+/// Moving a lane end onto its neighbour's shifts the lane over this distance.
+const JOIN_BLEND: f64 = 10.0
+
+/// A narrower lane end than this opens from or closes to no width.
+const TAPER_WIDTH: f64 = 0.1
+/// Smaller steps than this in the middle of a section are left as they are.
+const STEP: f64 = 0.001
+
+/// A place on the map, `z` its height.
+@derive(Copy)
+priv struct Xy { x: f64, y: f64, z: f64 = 0.0 }
+
+/// In the plane.
+fn Xy.distance(a: Xy, b: Xy) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+priv fn mix(a: Xy, b: Xy, t: f64) -> Xy {
+    Xy { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t }
+}
+
+/// One driving lane of one lane section.
+priv struct Piece {
+    road: u64,
+    section: u64,
+    id: i64,
+    forward: bool,
+    /// In increasing road s until the end of the build.
+    points: Vec<Xy>,
+    length: f64,
+    width: f64,
+    /// The width at the first and at the last point.
+    ends: [f64; 2],
+    speed: f64,
+    default_speed: bool,
+    /// Only for bikes.
+    bikes: bool,
+    left: Option<u64>,
+    right: Option<u64>,
+}
+
+/// One connected band of drivable lanes: its two sides, station by station.
+priv struct Strip { left: Vec<Xy>, right: Vec<Xy> }
+
+priv struct Net {
+    pieces: Vec<Piece>,
+    /// Per road, per section, per lane in section order: the piece, if a driving lane.
+    index: Vec<Vec<Vec<Option<u64>>>>,
+    strips: Vec<Strip>,
+    successors: Vec<Vec<u64>>,
+    points: u64,
+}
+
+priv fn is_driving(kind: str) -> bool {
+    kind == "driving" || kind == "entry" || kind == "exit" || kind == "onRamp" || kind == "offRamp"
+        || kind == "connectingRamp" || kind == "mwyEntry" || kind == "mwyExit" || kind == "slipLane"
+}
+
+/// Surface a car can be on without having left the road. A bike lane has no kerb beside the road.
+priv fn is_drivable(kind: str) -> bool {
+    is_driving(kind) || kind == "biking" || kind == "shoulder" || kind == "stop" || kind == "parking" || kind == "bidirectional"
+}
+
+/// `RECORD_SLACK`, or half the stretch if that is less.
+priv fn slack(from: f64, to: f64) -> f64 {
+    std.f64.min(RECORD_SLACK, 0.5 * (to - from))
+}
+
+/// The records in force on one stretch of a lane section.
+priv struct Records { geometry: u64, offset: Poly, height: Poly, lean: Poly, widths: Vec<Poly> }
+
+priv fn records_at(road: Road, section: Section, from: f64) -> Records {
+    let widths: Vec<Poly> = []
+    for lane in section.lanes {
+        widths.push(in_force(lane.widths, from - section.s))
+    }
+    Records {
+        geometry: geometry_at(road, from), offset: in_force(road.offsets, from), height: in_force(road.elevations, from),
+        lean: in_force(road.superelevations, from), widths,
+    }
+}
+
+/// Adds to `out` the lane boundaries at road position `s`, leftmost first: one more than there are
+/// lanes.
+priv fn station(road: Road, section: Section, r: Records, s: f64, mut points: u64, mut out: Vec<Xy>) fails { Error } {
+    let n = section.lanes.len()
+    points += n + 1
+    if points > MAX_POINTS {
+        fail bad(.Limit, road.id, "sampling needs more than MAX_POINTS points")
+    }
+    // First each lane's width, then the distance of each boundary to the left of the road, both in
+    // the place where the boundary goes: `x` for the width, `y` for the distance.
+    let first = out.len()
+    for i in 0..n {
+        let w = poly_at(r.widths[i], s - section.s)
+        if !(w >= -0.01 && w <= MAX_WIDTH) {
+            fail bad_lane(.Geometry, road.id, section.lanes[i].id, "width is negative or above MAX_WIDTH")
+        }
+        out.push(Xy { x: std.f64.max(w, 0.0), y: 0.0 })
+    }
+    let offset = poly_at(r.offset, s)
+    if !(std.f64.abs(offset) <= MAX_WIDTH) {
+        fail bad(.Geometry, road.id, "lane offset is above MAX_WIDTH")
+    }
+    out.push(Xy { x: 0.0, y: 0.0 })
+    let t = offset
+    out[first + section.left].y = offset
+    for k in 0..section.left {
+        let i = first + section.left - 1 - k
+        t += out[i].x
+        out[i].y = t
+    }
+    t = offset
+    for i in first + section.left..first + n {
+        t -= out[i].x
+        out[i + 1].y = t
+    }
+    let f = frame(road, r.geometry, r.height, r.lean, s)
+    if !(std.f64.abs(f.pose.roll) <= MAX_LEAN) {
+        fail bad(.Geometry, road.id, "superelevation is above MAX_LEAN")
+    }
+    for i in first..=first + n {
+        let p = Frame.at(f, out[i].y)
+        if !(std.f64.abs(p.x) <= MAX_COORD && std.f64.abs(p.y) <= MAX_COORD && std.f64.abs(p.z) <= MAX_COORD) {
+            fail bad(.Geometry, road.id, "coordinates beyond MAX_COORD")
+        }
+        out[i] = p
+    }
+}
+
+/// Whether a chord between `a` and `b` misses any boundary at fraction `t` by too much.
+priv fn deviates(a: [Xy], b: [Xy], at: [Xy], t: f64) -> bool {
+    for i in 0..at.len() {
+        let dx = b[i].x - a[i].x
+        let dy = b[i].y - a[i].y
+        let length = dx * dx + dy * dy
+        let px = at[i].x - a[i].x
+        let py = at[i].y - a[i].y
+        let u = if length > 0.0 { std.f64.clamp((px * dx + py * dy) / length, 0.0, 1.0) } else { t }
+        let p = mix(a[i], b[i], u)
+        if Xy.distance(at[i], p) > MAX_DEVIATION || std.f64.abs(at[i].z - p.z) > MAX_DEVIATION {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bent(p: Poly) -> bool {
+    p.c != 0.0 || p.d != 0.0
+}
+
+/// Whether every boundary is a straight line while these records hold.
+priv fn is_straight(road: Road, r: Records) -> bool {
+    if !(road.geometry[r.geometry].shape is .Line) || r.lean.b != 0.0 {
+        return false
+    }
+    if bent(r.offset) || bent(r.height) || bent(r.lean) {
+        return false
+    }
+    for w in r.widths {
+        if bent(w) {
+            return false
+        }
+    }
+    true
+}
+
+/// Lane boundaries station by station, `wide` points each.
+priv struct Stations {
+    points: Vec<Xy>,
+    wide: u64,
+    count: u64,
+    /// Stations at the same `s` as the one before, where some boundary makes a step.
+    steps: Vec<u64>,
+}
+
+/// Boundary `i` at station `k`.
+fn Stations.at(s: Stations, k: u64, i: u64) -> Xy {
+    s.points[k * s.wide + i]
+}
+
+/// Adds where the records of a list start, `base` further on, if within the section.
+priv fn add_starts(list: Vec<Poly>, base: f64, from: f64, end: f64, mut marks: Vec<f64>) {
+    // A binary search: a file may have very many sections and very many records.
+    for i in records_until(list, from - base)..list.len() {
+        if base + list[i].s >= end {
+            break
+        }
+        marks.push(base + list[i].s)
+    }
+}
+
+/// Stations over a section, dense enough that no boundary is further than `MAX_DEVIATION`
+/// from its polyline. Record starts are always stations.
+priv fn sample(road: Road, section: Section, end: f64, mut points: u64) -> Stations fails { Error } {
+    let marks: Vec<f64> = [end]
+    for i in geometry_at(road, section.s)..road.geometry.len() {
+        let s = road.geometry[i].s
+        if s >= end {
+            break
+        }
+        marks.push(s)
+    }
+    add_starts(road.offsets, 0.0, section.s, end, mut marks)
+    add_starts(road.elevations, 0.0, section.s, end, mut marks)
+    add_starts(road.superelevations, 0.0, section.s, end, mut marks)
+    for i in 0..section.lanes.len() {
+        add_starts(section.lanes[i].widths, section.s, section.s, end, mut marks)
+    }
+    marks.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let wide = section.lanes.len() + 1
+    let inset = slack(section.s, end)
+    let lo = section.s
+    let out = Stations { points: [], wide, count: 0, steps: [] }
+    // The ends still to reach, the nearest last, and the stations there.
+    let todo: Vec<f64> = []
+    let highs: Vec<Xy> = []
+    let probe: Vec<Xy> = []
+    for mark in marks {
+        // Near the ends of the section the records just inside it hold.
+        if mark - lo < 0.001 || mark < section.s + inset || (mark > end - inset && mark < end) || mark > end {
+            continue
+        }
+        let r = records_at(road, section, 0.5 * (lo + mark))
+        probe.clear()
+        station(road, section, r, lo, mut points, mut probe)?
+        let before = out.points.len()
+        let step = false
+        if out.count > 0 {
+            for i in 0..wide {
+                let p = out.points[before - wide + i]
+                step = step || !(Xy.distance(p, probe[i]) <= STEP && std.f64.abs(p.z - probe[i].z) <= STEP)
+            }
+        }
+        if out.count > 0 && !step {
+            for i in 0..wide {
+                out.points[before - wide + i] = probe[i]
+            }
+        } else {
+            if step {
+                out.steps.push(out.count)
+            }
+            out.points.append_cloned(probe)
+            out.count += 1
+        }
+        let chunks = std.f64.ceil((mark - lo) / CHUNK).to_u64()
+        let from = lo
+        for k in 0..chunks {
+            todo.push(mark - (mark - from) * k.to_f64() / chunks.to_f64())
+        }
+        let straight = is_straight(road, r)
+        while !todo.is_empty() {
+            let hi = todo[todo.len() - 1]
+            // Of the ends in `todo`, those halfway have been reached for before.
+            if highs.is_empty() {
+                station(road, section, r, hi, mut points, mut highs)?
+            }
+            let top = highs.len() - wide
+            let split = false
+            if !straight && hi - lo > 0.02 {
+                // The middle first: there a bend is furthest from its chord.
+                let quarters: [f64; 3] = [0.5, 0.25, 0.75]
+                for q in quarters {
+                    probe.clear()
+                    station(road, section, r, lo + (hi - lo) * q, mut points, mut probe)?
+                    if deviates(out.points[out.points.len() - wide..out.points.len()], highs[top..top + wide], probe[0..wide], q) {
+                        split = true
+                        break
+                    }
+                }
+            }
+            if split {
+                todo.push(0.5 * (lo + hi))
+                station(road, section, r, 0.5 * (lo + hi), mut points, mut highs)?
+            } else {
+                let _ = todo.pop() ?? 0.0
+                for i in top..top + wide {
+                    out.points.push(highs[i])
+                }
+                highs.truncate(top)
+                out.count += 1
+                lo = hi
+            }
+        }
+    }
+    if out.count == 0 {
+        station(road, section, records_at(road, section, 0.5 * (section.s + end)), section.s, mut points, mut out.points)?
+        out.count = 1
+    }
+    out
+}
+
+/// Spreads each step of a lane's centre line, at a point of `steps`, over `JOIN_BLEND` metres on
+/// either side, but not beyond the lane's ends.
+priv fn ease(road: str, mut points: Vec<Xy>, steps: Vec<u64>, mut work: u64) fails { Error } {
+    // Metres along the lane, the steps themselves not counted.
+    let along: Vec<f64> = [0.0]
+    let next: u64 = 0
+    for k in 1..points.len() {
+        let is_step = next < steps.len() && steps[next] == k
+        if is_step {
+            next += 1
+        }
+        along.push(along[k - 1] + if is_step { 0.0 } else { Xy.distance(points[k - 1], points[k]) })
+    }
+    let last = points.len() - 1
+    let file = points.clone()
+    for b in steps {
+        let (from, to) = (file[b - 1], file[b])
+        let before = std.f64.min(JOIN_BLEND, along[b])
+        let after = std.f64.min(JOIN_BLEND, along[last] - along[b])
+        if work > MAX_POINTS {
+            fail bad(.Limit, road, "sampling needs more than MAX_POINTS points")
+        }
+        if before + after <= 0.0 {
+            continue
+        }
+        // Each side takes a share as long as it is, so that both turn by the same.
+        let share = before / (before + after)
+        let k = b
+        while k > 0 && along[b] - along[k - 1] < before {
+            k -= 1
+            work += 1
+            let w = share * (1.0 - (along[b] - along[k]) / before)
+            points[k] = shifted(points[k], from, to, w)
+        }
+        k = b
+        while k <= last && along[k] - along[b] < after {
+            let w = (share - 1.0) * (1.0 - (along[k] - along[b]) / after)
+            points[k] = shifted(points[k], from, to, w)
+            k += 1
+            work += 1
+        }
+    }
+}
+
+/// `p` moved by `w` times the way from `a` to `b`.
+priv fn shifted(p: Xy, a: Xy, b: Xy, w: f64) -> Xy {
+    Xy { x: p.x + w * (b.x - a.x), y: p.y + w * (b.y - a.y), z: p.z + w * (b.z - a.z) }
+}
+
+/// Lowest road speed limit in force somewhere in [from, to).
+priv fn road_speed(road: Road, from: f64, to: f64) -> Option<f64> {
+    // The last record at or before `from`.
+    let lo: u64 = 0
+    let hi = road.speeds.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if road.speeds[mid].s <= from {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let best: Option<f64> = .None
+    for i in lo..road.speeds.len() {
+        if road.speeds[i].s >= to {
+            break
+        }
+        if road.speeds[i].limit_mps is .Some(limit) {
+            best = .Some(std.f64.min(best ?? limit, limit))
+        }
+    }
+    best
+}
+
+priv fn add_section(road: Road, r: u64, si: u64, mut net: Net, mut skipped: Map<str, u64>) fails { Error } {
+    let section = road.sections[si]
+    let end = if si + 1 < road.sections.len() { road.sections[si + 1].s } else { road.length }
+    let stations = sample(road, section, end, mut net.points)?
+    let n = section.lanes.len()
+    let inset = slack(section.s, end)
+    let along_road = road_speed(road, section.s + inset, end - inset)
+    let ids: Vec<Option<u64>> = []
+    // Lanes along s first, each side from the middle outwards, so that mirrored files give
+    // mirrored maps lane for lane.
+    let order: Vec<u64> = []
+    let sides: [bool; 2] = [true, false]
+    for along in sides {
+        if along != road.left_hand {
+            for i in section.left..n {
+                order.push(i)
+            }
+        } else {
+            for k in 0..section.left {
+                order.push(section.left - 1 - k)
+            }
+        }
+    }
+    for _ in 0..n {
+        ids.push(.None)
+    }
+    for i in order {
+        let lane = section.lanes[i]
+        let bikes = lane.kind == "biking"
+        if !is_driving(lane.kind) && !bikes {
+            // Parking lanes are counted by `place_objects`, if nobody can stand there.
+            if lane.kind != "parking" {
+                count(mut skipped, "lane:${lane.kind}")
+            }
+            continue
+        }
+        if net.pieces.len() >= MAX_LANES {
+            fail bad(.Limit, road.id, "more than MAX_LANES driving lanes")
+        }
+        let points: Vec<Xy> = []
+        let length: f64 = 0.0
+        let width: f64 = 0.0
+        for k in 0..stations.count {
+            let (high, low) = (Stations.at(stations, k, i), Stations.at(stations, k, i + 1))
+            let p = mix(high, low, 0.5)
+            width += high.distance(low)
+            if k > 0 {
+                length += p.distance(points[k - 1])
+            }
+            points.push(p)
+        }
+        if !stations.steps.is_empty() {
+            ease(road.id, mut points, stations.steps, mut net.points)?
+            length = 0.0
+            for k in 1..points.len() {
+                length += points[k].distance(points[k - 1])
+            }
+        }
+        let limit: Option<f64> = match lane.limit_mps {
+            .Some(v) => .Some(v),
+            .None => along_road,
+        }
+        ids[i] = .Some(net.pieces.len())
+        net.pieces.push(Piece {
+            road: r,
+            section: si,
+            id: lane.id,
+            forward: (lane.id < 0) != road.left_hand,
+            points,
+            length,
+            width: std.f64.max(width / stations.count.to_f64(), 0.1),
+            ends: [
+                Xy.distance(Stations.at(stations, 0, i), Stations.at(stations, 0, i + 1)),
+                Xy.distance(Stations.at(stations, stations.count - 1, i), Stations.at(stations, stations.count - 1, i + 1)),
+            ],
+            speed: limit ?? DEFAULT_LIMIT_MPS,
+            default_speed: limit.is_none(),
+            bikes,
+            left: .None,
+            right: .None,
+        })
+        net.successors.push([])
+    }
+    // Neighbours: adjacent driving lanes of the same side. Left is seen in driving direction.
+    for i in 1..n {
+        if (i == section.left) || !(ids[i - 1] is .Some(high)) || !(ids[i] is .Some(low)) {
+            continue
+        }
+        let a = ids[i - 1] ?? 0
+        let b = ids[i] ?? 0
+        if net.pieces[a].bikes != net.pieces[b].bikes {
+            continue
+        }
+        // `a` is the one with the larger lane id.
+        if net.pieces[a].forward {
+            net.pieces[a].right = .Some(b)
+            net.pieces[b].left = .Some(a)
+        } else {
+            net.pieces[a].left = .Some(b)
+            net.pieces[b].right = .Some(a)
+        }
+    }
+    add_strips(section, stations, mut net)
+    net.index[r].push(ids)
+}
+
+/// One strip per run of drivable lanes. Lanes of no width do not break a run. A bike path on its own
+/// is none: it is not part of the road.
+priv fn add_strips(section: Section, stations: Stations, mut net: Net) {
+    let n = section.lanes.len()
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let road = false
+    for i in 0..=n {
+        let open = i < n && is_drivable(section.lanes[i].kind)
+        let flat = i < n && for k in 0..stations.count {
+            if Xy.distance(Stations.at(stations, k, i), Stations.at(stations, k, i + 1)) > 0.001 {
+                break false
+            }
+        } else {
+            true
+        }
+        if open {
+            if first.is_none() {
+                first = .Some(i)
+            }
+            last = i + 1
+            road = road || section.lanes[i].kind != "biking"
+        } else if !flat || i == n {
+            if first is .Some(from) && road {
+                let strip = Strip { left: [], right: [] }
+                for k in 0..stations.count {
+                    strip.left.push(Stations.at(stations, k, from))
+                    strip.right.push(Stations.at(stations, k, last))
+                }
+                net.strips.push(strip)
+            }
+            first = .None
+            road = false
+        }
+    }
+}
+
+/// The lane `id` of a road's first or last section, as (section, position in it).
+priv fn find_lane(road: Road, at_end: bool, id: i64) -> (u64, u64) fails { Error } {
+    let si = if at_end { road.sections.len() - 1 } else { 0 }
+    find_in(road, si, id)?
+}
+
+priv fn find_in(road: Road, si: u64, id: i64) -> (u64, u64) fails { Error } {
+    for i in 0..road.sections[si].lanes.len() {
+        if road.sections[si].lanes[i].id == id {
+            return (si, i)
+        }
+    }
+    fail bad_lane(.Reference, road.id, id, "a link names a lane that does not exist")
+}
+
+/// One side of a lane link: a lane and which of its ends (in road s) touches the other.
+@derive(Copy)
+priv struct LinkSide { road: u64, section: u64, position: u64, at_end: bool }
+
+priv fn link(doc: Document, a: LinkSide, b: LinkSide, mut net: Net, mut skipped: Map<str, u64>) fails { Error } {
+    let pa = net.index[a.road][a.section][a.position]
+    let pb = net.index[b.road][b.section][b.position]
+    let (x, y): (u64, u64) = match (pa, pb) {
+        (.Some(x), .Some(y)) => (x, y),
+        (.None, .None) => return,
+        _ => {
+            count(mut skipped, "link to a non-driving lane")
+            return
+        },
+    }
+    if net.pieces[x].bikes != net.pieces[y].bikes {
+        count(mut skipped, "link to a non-driving lane")
+        return
+    }
+    // A forward lane leaves at its s end, a backward one at its s start.
+    let a_exits = a.at_end == net.pieces[x].forward
+    let b_exits = b.at_end == net.pieces[y].forward
+    if a_exits == b_exits {
+        fail bad_lane(.Reference, doc.roads[a.road].id, net.pieces[x].id, "linked lanes run against each other")
+    }
+    let (from, to, from_end, to_end): (u64, u64, bool, bool) =
+        if a_exits { (x, y, a.at_end, b.at_end) } else { (y, x, b.at_end, a.at_end) }
+    let p = net.pieces[from].points[if from_end { net.pieces[from].points.len() - 1 } else { 0 }]
+    let q = net.pieces[to].points[if to_end { net.pieces[to].points.len() - 1 } else { 0 }]
+    // A lane that opens or closes there may lie on the border of the other.
+    let narrow = tapers(net.pieces[from], from_end) || tapers(net.pieces[to], to_end)
+    let half = 0.5 * std.f64.max(net.pieces[from].ends[if from_end { 1u64 } else { 0u64 }], net.pieces[to].ends[if to_end { 1u64 } else { 0u64 }])
+    if p.distance(q) > MAX_JOIN + STEP + (if narrow { half } else { 0.0 }) {
+        count(mut skipped, "lane link with a gap")
+        return
+    }
+    if !net.successors[from].contains(to) {
+        net.successors[from].push(to)
+    }
+}
+
+/// Whether the lane has next to no width at its first point or, if `last`, at its last.
+priv fn tapers(p: Piece, last: bool) -> bool {
+    p.ends[if last { 1u64 } else { 0u64 }] < TAPER_WIDTH
+}
+
+priv fn road_index(ids: Map<str, u64>, id: str, from: str) -> u64 fails { Error } {
+    let .Some(i) = ids.lookup(id) else {
+        fail bad(.Reference, from, "a link names road $id, which does not exist")
+    }
+    i
+}
+
+priv fn add_links(doc: Document, mut net: Net, mut skipped: Map<str, u64>) fails { Error } {
+    let ids: Map<str, u64> = Map.new()
+    for r in 0..doc.roads.len() {
+        ids.insert(doc.roads[r].id.clone(), r)
+    }
+    let junctions: Set<str> = Set.new()
+    for j in doc.junctions {
+        let _ = junctions.insert(j.clone())
+    }
+    let ends: [bool; 2] = [false, true]
+    for r in 0..doc.roads.len() {
+        let road = doc.roads[r]
+        for at_end in ends {
+            // Road links must point somewhere even when no lane uses them.
+            let end_link = if at_end { road.successor } else { road.predecessor }
+            if end_link is .Some(l) {
+                if l.junction && !junctions.contains(l.id) {
+                    fail bad(.Reference, road.id, "a link names junction ${l.id}, which does not exist")
+                }
+                if !l.junction {
+                    let _ = road_index(ids, l.id, road.id)?
+                }
+            }
+            for si in 0..road.sections.len() {
+                let inside = if at_end { si + 1 < road.sections.len() } else { si > 0 }
+                for i in 0..road.sections[si].lanes.len() {
+                    let lane = road.sections[si].lanes[i]
+                    let targets = if at_end { lane.successors } else { lane.predecessors }
+                    let here = LinkSide { road: r, section: si, position: i, at_end }
+                    for target in targets {
+                        if inside {
+                            let next = if at_end { si + 1 } else { si - 1 }
+                            let (s, p) = find_in(road, next, target)?
+                            link(doc, here, LinkSide { road: r, section: s, position: p, at_end: !at_end }, mut net, mut skipped)?
+                            continue
+                        }
+                        match end_link {
+                            .Some(l) if !l.junction => {
+                                let other = road_index(ids, l.id, road.id)?
+                                let (s, p) = find_lane(doc.roads[other], l.at_end, target)?
+                                link(doc, here, LinkSide { road: other, section: s, position: p, at_end: l.at_end }, mut net, mut skipped)?
+                            },
+                            _ => count(mut skipped, "lane link without a road link"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in doc.connections {
+        let from = road_index(ids, c.incoming, c.incoming)?
+        let via = road_index(ids, c.connecting, c.incoming)?
+        // The connecting road says which end of the incoming road it starts from.
+        let back = if c.at_end { doc.roads[via].successor.clone() } else { doc.roads[via].predecessor.clone() }
+        let from_end: bool = match back {
+            .Some(l) if !l.junction && l.id == c.incoming => l.at_end,
+            _ => {
+                if doc.roads[from].successor is .Some(s) && s.junction && s.id == c.junction {
+                    true
+                } else if doc.roads[from].predecessor is .Some(p) && p.junction && p.id == c.junction {
+                    false
+                } else {
+                    fail bad(.Reference, c.incoming, "incoming road does not reach junction ${c.junction}")
+                }
+            },
+        }
+        for l in c.links {
+            let (s, p) = find_lane(doc.roads[from], from_end, l.0)?
+            let (vs, vp) = find_lane(doc.roads[via], c.at_end, l.1)?
+            let a = LinkSide { road: from, section: s, position: p, at_end: from_end }
+            let b = LinkSide { road: via, section: vs, position: vp, at_end: c.at_end }
+            link(doc, a, b, mut net, mut skipped)?
+        }
+    }
+}
+
+priv fn root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let x = i
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    x
+}
+
+/// Makes linked lane ends the very same point, easing each lane over to it. Lane `i` starts at node `2i` and ends at `2i + 1`;
+/// a lane too short to keep has both in one node.
+priv fn join_ends(mut net: Net, short: Vec<bool>) {
+    let n = net.pieces.len()
+    let parent: Vec<u64> = []
+    for i in 0..2 * n {
+        parent.push(i)
+    }
+    for i in 0..n {
+        // Driving order: the start of a backward lane is its last point.
+        if short[i] {
+            let a = root(mut parent, 2 * i)
+            let b = root(mut parent, 2 * i + 1)
+            parent[a] = b
+        }
+        for next in net.successors[i] {
+            let a = root(mut parent, 2 * i + 1)
+            let b = root(mut parent, 2 * next)
+            parent[a] = b
+        }
+    }
+    // A lane that opens or closes comes over to the others. They stay where they are.
+    let full = Vec.filled(2 * n, false)
+    for i in 0..2 * n {
+        let piece: view Piece = net.pieces[i / 2]
+        if !tapers(piece, (i % 2 == 0) != piece.forward) {
+            full[root(mut parent, i)] = true
+        }
+    }
+    let sum = Vec.filled(2 * n, Xy { x: 0.0, y: 0.0 })
+    let members = Vec.filled(2 * n, 0.0f64)
+    for i in 0..2 * n {
+        let piece = net.pieces[i / 2]
+        let first = (i % 2 == 0) == piece.forward
+        let p = piece.points[if first { 0 } else { piece.points.len() - 1 }]
+        let at = root(mut parent, i)
+        if full[at] && tapers(piece, !first) {
+            continue
+        }
+        sum[at] = Xy { x: sum[at].x + p.x, y: sum[at].y + p.y, z: sum[at].z + p.z }
+        members[at] += 1.0
+    }
+    for i in 0..n {
+        if short[i] {
+            continue
+        }
+        // Shifts of the first and the last point; the lane between takes a share that falls
+        // off linearly, so no part of it turns by more than shift over blend length.
+        let nodes: [u64; 2] = if net.pieces[i].forward { [2 * i, 2 * i + 1] } else { [2 * i + 1, 2 * i] }
+        let last = net.pieces[i].points.len() - 1
+        let ends: [Xy; 2] = [net.pieces[i].points[0], net.pieces[i].points[last]]
+        let shift: [Xy; 2] = ends
+        for e in 0..2 {
+            let at = root(mut parent, nodes[e])
+            shift[e] = Xy { x: sum[at].x / members[at] - ends[e].x, y: sum[at].y / members[at] - ends[e].y, z: sum[at].z / members[at] - ends[e].z }
+        }
+        let length = net.pieces[i].length
+        let blend = std.f64.min(JOIN_BLEND, length)
+        let along: f64 = 0.0
+        let before = ends[0]
+        for k in 0..=last {
+            let p = net.pieces[i].points[k]
+            along += before.distance(p)
+            before = p
+            let u = if k == 0 { 1.0 } else { std.f64.max(1.0 - along / blend, 0.0) }
+            let v = if k == last { 1.0 } else { std.f64.max(1.0 - (length - along) / blend, 0.0) }
+            net.pieces[i].points[k] = Xy { x: p.x + u * shift[0].x + v * shift[1].x, y: p.y + u * shift[0].y + v * shift[1].y, z: p.z + u * shift[0].z + v * shift[1].z }
+        }
+    }
+}
+
+/// Successors among the lanes that are kept: a short lane is replaced by what follows it.
+priv fn contract(net: Net, short: Vec<bool>) -> Vec<Vec<u64>> fails { Error } {
+    let out: Vec<Vec<u64>> = []
+    let followed: u64 = 0
+    for i in 0..net.pieces.len() {
+        let next: Vec<u64> = []
+        if !short[i] {
+            let seen: Set<u64> = Set.new()
+            let todo = net.successors[i].clone()
+            while !todo.is_empty() {
+                let j = todo.pop() ?? 0
+                if !seen.insert(j) {
+                    continue
+                }
+                if short[j] {
+                    followed += net.successors[j].len()
+                    if followed > MAX_SHORT_LINKS {
+                        fail bad(.Limit, "", "more than MAX_SHORT_LINKS links between short lanes")
+                    }
+                    for k in net.successors[j] {
+                        todo.push(k)
+                    }
+                } else {
+                    next.push(j)
+                }
+            }
+            next.sort()
+        }
+        out.push(next)
+    }
+    out
+}
+
+/// Strongly connected component of every lane (Kosaraju, without recursion).
+priv fn components(successors: Vec<Vec<u64>>) -> Vec<u64> {
+    let n = successors.len()
+    let order: Vec<u64> = []
+    let seen = Vec.filled(n, false)
+    let todo: Vec<(u64, u64)> = []
+    for start in 0..n {
+        if seen[start] {
+            continue
+        }
+        seen[start] = true
+        todo.push((start, 0))
+        while !todo.is_empty() {
+            let (at, k) = todo[todo.len() - 1]
+            if k < successors[at].len() {
+                todo[todo.len() - 1] = (at, k + 1)
+                let next = successors[at][k]
+                if !seen[next] {
+                    seen[next] = true
+                    todo.push((next, 0))
+                }
+            } else {
+                let _ = todo.pop() ?? (0, 0)
+                order.push(at)
+            }
+        }
+    }
+    let back: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        back.push([])
+    }
+    for i in 0..n {
+        for next in successors[i] {
+            back[next].push(i)
+        }
+    }
+    let component = Vec.filled(n, n)
+    let open: Vec<u64> = []
+    let found: u64 = 0
+    while !order.is_empty() {
+        let start = order.pop() ?? 0
+        if component[start] != n {
+            continue
+        }
+        component[start] = found
+        open.push(start)
+        while !open.is_empty() {
+            let at = open.pop() ?? 0
+            for p in back[at] {
+                if component[p] == n {
+                    component[p] = found
+                    open.push(p)
+                }
+            }
+        }
+        found += 1
+    }
+    component
+}
+
+/// A neighbour's number in the map, if it was kept.
+priv fn kept(new_index: Vec<u32>, i: Option<u64>) -> Option<u32> {
+    match i {
+        .Some(k) if new_index[k] != std.u32.MAX => .Some(new_index[k]),
+        _ => .None,
+    }
+}

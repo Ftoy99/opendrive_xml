@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Invented: a hill, banked bends, lanes given by borders, road marks, and a road under a bridge. -->
+<OpenDRIVE>
+  <header revMajor="1" revMinor="6"/>
+  <road id="hill" name="" length="200.0" junction="-1">
+    <link><predecessor elementType="road" elementId="west" contactPoint="end"/><successor elementType="road" elementId="east" contactPoint="start"/></link>
+    <planView><geometry s="0" x="0.0" y="0.0" hdg="0.0" length="200.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0"/><elevation s="20" a="0" b="0" c="0.0072" d="-9.6e-05"/><elevation s="70" a="6" b="0" c="0" d="0"/><elevation s="130" a="6" b="0" c="-0.0072" d="9.6e-05"/><elevation s="180" a="0" b="0" c="0" d="0"/></elevationProfile>
+    <lateralProfile><superelevation s="0" a="0" b="0" c="0" d="0"/></lateralProfile>
+    <lanes><laneSection s="0"><left><lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></left><center><lane id="0" type="none" level="false"><roadMark sOffset="0" type="solid broken" color="yellow" width="0.12"/></lane></center><right><lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></right></laneSection></lanes>
+  </road>
+  <road id="east" name="" length="188.49555921538757" junction="-1">
+    <link><predecessor elementType="road" elementId="hill" contactPoint="end"/><successor elementType="road" elementId="border" contactPoint="start"/></link>
+    <planView><geometry s="0" x="200.0" y="0.0" hdg="0.0" length="188.49555921538757"><arc curvature="0.016666666666666666"/></geometry></planView>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0.0002" d="0"/></elevationProfile>
+    <lateralProfile><superelevation s="0" a="0" b="0" c="0" d="0"/><superelevation s="5" a="0" b="0" c="0.0006" d="-1e-05"/><superelevation s="45" a="0.32" b="0" c="0" d="0"/><superelevation s="143.49555921538757" a="0.32" b="0" c="-0.0006" d="1e-05"/><superelevation s="183.49555921538757" a="0" b="0" c="0" d="0"/></lateralProfile>
+    <lanes><laneSection s="0"><left><lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></left><center><lane id="0" type="none" level="false"><roadMark sOffset="0" type="solid broken" color="yellow" width="0.12"/></lane></center><right><lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></right></laneSection></lanes>
+  </road>
+  <road id="border" name="" length="200.0" junction="-1">
+    <link><predecessor elementType="road" elementId="east" contactPoint="end"/><successor elementType="road" elementId="west" contactPoint="start"/></link>
+    <planView><geometry s="0" x="200.0" y="120.0" hdg="3.141592653589793" length="200.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="7.106115168784338" b="0.07539822368615504" c="-0.0003769911184307752" d="0"/></elevationProfile>
+    <lateralProfile><superelevation s="0" a="0" b="0.001" c="0" d="0"/></lateralProfile>
+    <lanes><laneSection s="0"><left><lane id="2" type="shoulder" level="false"><border sOffset="0" a="5" b="0" c="0" d="0"/><border sOffset="120" a="5.5" b="0" c="0" d="0"/></lane><lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><border sOffset="0" a="3.5" b="0" c="0" d="0"/><border sOffset="60" a="3.5" b="0" c="0.0006" d="-6e-06"/><border sOffset="120" a="4.36" b="0" c="0" d="0"/><roadMark sOffset="0" type="broken" color="white" width="0.12"/><roadMark sOffset="80" type="solid" color="white" width="0.12"/></lane></left><center><lane id="0" type="none" level="false"><roadMark sOffset="0" type="none" color="standard" width="0.12"/></lane></center><right><lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><border sOffset="0" a="-3.5" b="0" c="0" d="0"/></lane></right></laneSection></lanes>
+  </road>
+  <road id="west" name="" length="188.49555921538757" junction="-1">
+    <link><predecessor elementType="road" elementId="border" contactPoint="end"/><successor elementType="road" elementId="hill" contactPoint="start"/></link>
+    <planView><geometry s="0" x="0.0" y="120.0" hdg="3.141592653589793" length="188.49555921538757"><arc curvature="0.016666666666666666"/></geometry></planView>
+    <elevationProfile><elevation s="0" a="7.1061151687843385" b="0" c="-0.0006000000000000002" d="2.1220659078919385e-06"/></elevationProfile>
+    <lateralProfile><superelevation s="0" a="0" b="0" c="0" d="0"/><superelevation s="5" a="0" b="0" c="0.0006" d="-1e-05"/><superelevation s="45" a="0.32" b="0" c="0" d="0"/><superelevation s="143.49555921538757" a="0.32" b="0" c="-0.0006" d="1e-05"/><superelevation s="183.49555921538757" a="0" b="0" c="0" d="0"/></lateralProfile>
+    <lanes><laneSection s="0"><left><lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></left><center><lane id="0" type="none" level="false"><roadMark sOffset="0" type="solid broken" color="yellow" width="0.12"/></lane></center><right><lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></right></laneSection></lanes>
+  </road>
+  <road id="under" name="" length="100.0" junction="-1">
+    <link></link>
+    <planView><geometry s="0" x="100.0" y="-50.0" hdg="1.5707963267948966" length="100.0"><line/></geometry></planView>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0"/></elevationProfile>
+    <lateralProfile><superelevation s="0" a="0" b="0" c="0" d="0"/></lateralProfile>
+    <lanes><laneSection s="0"><left><lane id="1" type="driving" level="false"><link><predecessor id="1"/><successor id="1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></left><center><lane id="0" type="none" level="false"><roadMark sOffset="0" type="solid broken" color="yellow" width="0.12"/></lane></center><right><lane id="-1" type="driving" level="false"><link><predecessor id="-1"/><successor id="-1"/></link><width sOffset="0" a="3.5" b="0" c="0" d="0"/><roadMark sOffset="0" type="solid" color="white" width="0.12"/></lane></right></laneSection></lanes>
+  </road>
+</OpenDRIVE>

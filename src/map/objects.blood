@@ -1,0 +1,141 @@
+/// Parking places and walls of buildings.
+namespace opendrive_xml
+
+/// A car stands on 6 m of a parking lane that is at least this wide.
+const BAY: f64 = 6.0
+const BAY_WIDTH: f64 = 2.0
+/// On a parking lane nobody stands nearer than this to the end of the road.
+const BAY_CLEAR: f64 = 5.0
+/// Size of a car, which a parking space has to hold.
+const CAR_LENGTH: f64 = 4.5
+const CAR_WIDTH: f64 = 1.8
+
+/// Whether something from `low` to `high`, to the left of the road at `s`, is on a lane to drive on.
+priv fn on_lane(road: Road, s: f64, low: f64, high: f64) -> bool {
+    let section: view Section = road.sections[section_at(road, s)]
+    for i in 0..section.lanes.len() {
+        let kind = section.lanes[i].kind.clone()
+        let (a, b) = sides_of(road, section, i, s)
+        if (is_driving(kind) || kind == "biking") && std.f64.min(a, b) < high - 0.01 && std.f64.max(a, b) > low + 0.01 {
+            return true
+        }
+    }
+    false
+}
+
+/// Heading of a car parked there: in the direction of traffic on that side of the road, unless it
+/// stands across it.
+priv fn parked_heading(road: Road, along: f64, turn: f64, t: f64) -> f64 {
+    let forward = (t < 0.0) != road.left_hand
+    let (_, cos) = std.f64.sin_cos(turn)
+    along + turn + if std.f64.abs(cos) > 0.5 && (cos > 0.0) != forward { std.f64.PI } else { 0.0 }
+}
+
+priv fn park(mut map: LaneMap, p: RoadPose, heading: f64) {
+    let (sin, cos) = std.f64.sin_cos(heading)
+    map.parking.push(Pose { x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32(), heading: heading_of(map.left_hand, cos.to_f32(), sin.to_f32()) })
+}
+
+/// Puts parking spaces, parking lanes and buildings on `map`. A road with parking spaces has them
+/// painted on its parking lanes, which then give no places of their own.
+priv fn place_objects(doc: Document, mut map: LaneMap, mut skipped: Map<str, u64>) {
+    let through: Set<str> = Set.new()
+    for c in doc.connections {
+        if !c.direct {
+            let _ = through.insert(c.connecting.clone())
+        }
+    }
+    for road in doc.roads {
+        let spaces = false
+        for o in road.objects {
+            if o.building {
+                if !add_building(road, o, mut map) {
+                    count(mut skipped, o.what)
+                }
+                continue
+            }
+            spaces = true
+            // A car stands along the longer side.
+            let turn = o.heading + if o.width > o.length { 0.5 * std.f64.PI } else { 0.0 }
+            let (sin, cos) = std.f64.sin_cos(turn)
+            let reach = 0.5 * (std.f64.abs(sin) * CAR_LENGTH + std.f64.abs(cos) * CAR_WIDTH)
+            if std.f64.max(o.length, o.width) < CAR_LENGTH || std.f64.min(o.length, o.width) < CAR_WIDTH
+                || on_lane(road, o.s, o.t - reach, o.t + reach) {
+                count(mut skipped, o.what)
+                continue
+            }
+            let p = Road.pose_at(road, o.s, o.t)
+            park(mut map, p, parked_heading(road, p.heading, turn, o.t))
+        }
+        for si in 0..road.sections.len() {
+            let section: view Section = road.sections[si]
+            let end = if si + 1 < road.sections.len() { road.sections[si + 1].s } else { road.length }
+            for i in 0..section.lanes.len() {
+                if section.lanes[i].kind != "parking" || spaces {
+                    continue
+                }
+                let from = std.f64.max(section.s, BAY_CLEAR)
+                let room = std.f64.min(end, road.length - BAY_CLEAR) - from
+                let bays = if through.contains(road.id) { 0u64 } else { std.f64.max(room / BAY, 0.0).to_u64() }
+                let found = false
+                for k in 0..bays {
+                    let s = from + 0.5 * (room - bays.to_f64() * BAY) + (k.to_f64() + 0.5) * BAY
+                    let (inner, outer) = sides_of(road, section, i, s)
+                    if std.f64.abs(outer - inner) >= BAY_WIDTH - 0.01 {
+                        let t = 0.5 * (inner + outer)
+                        let p = Road.pose_at(road, s, t)
+                        park(mut map, p, parked_heading(road, p.heading, 0.0, t))
+                        found = true
+                    }
+                }
+                if !found {
+                    count(mut skipped, "lane:parking")
+                }
+            }
+        }
+    }
+}
+
+/// Walls round a building, all as high as the road beside it. False if the map has too many already.
+priv fn add_building(road: Road, o: RoadObject, mut map: LaneMap) -> bool {
+    let middle = Road.pose_at(road, o.s, o.t)
+    let (sin, cos) = std.f64.sin_cos(middle.heading + o.heading)
+    let corners = o.outline.clone()
+    if corners.len() < 3 {
+        let (u, v) = (0.5 * o.length, 0.5 * o.width)
+        corners = [
+            Corner { u, v, on_road: false }, Corner { u: -u, v, on_road: false },
+            Corner { u: -u, v: -v, on_road: false }, Corner { u, v: -v, on_road: false },
+        ]
+    }
+    if map.walls.len() + corners.len() > MAX_WALLS {
+        return false
+    }
+    let points: Vec<Point> = []
+    for c in corners {
+        let p = if c.on_road {
+            let q = Road.pose_at(road, std.f64.clamp(c.u, 0.0, road.length), c.v)
+            Xy { x: q.x, y: q.y, z: middle.z }
+        } else {
+            Xy { x: middle.x + cos * c.u - sin * c.v, y: middle.y + sin * c.u + cos * c.v, z: middle.z }
+        }
+        points.push(Xy.to_point(p))
+    }
+    for k in 0..points.len() {
+        let a = points[k]
+        let b = points[(k + 1) % points.len()]
+        if a != b {
+            map.walls.push(Segment.between(a, b))
+        }
+    }
+    true
+}
+
+/// Heading of the direction `(dx, dy)`. West is half a turn either way: `pi` in right-hand and `-pi`
+/// in left-hand traffic, so that a mirrored file gives the negated heading in every bit.
+priv fn heading_of(left_hand: bool, dx: f32, dy: f32) -> f32 {
+    if dy == 0.0 && dx < 0.0 {
+        return if left_hand { -std.f32.PI } else { std.f32.PI }
+    }
+    std.f32.atan2(dy, dx)
+}

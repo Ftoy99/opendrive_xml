@@ -1,0 +1,703 @@
+/// Element tree to roads and junctions, with every value checked.
+namespace opendrive_xml
+
+/// Reads the text of a `.xodr` file, OpenDRIVE 1.4 to 1.7. Anything not read is counted in
+/// `Document.skipped`; a file with a fault in its roads gives an error.
+pub fn parse(text: str) -> Document fails { Error } {
+    let tree = parse_tree(text)?
+    read_document(tree)?
+}
+
+priv fn text(t: Tree, node: u64, name: str, road: str) -> str fails { Error } {
+    let .Some(v) = attribute(t, node, name) else {
+        fail bad(.Missing, road, "<${t.nodes[node].name}> has no $name")
+    }
+    v
+}
+
+priv fn number(t: Tree, node: u64, name: str, road: str) -> f64 fails { Error } {
+    let v = text(t, node, name, road)?
+    let x = try { std.num.parse_f64(v.trim())? } catch {
+        _ => fail bad(.BadValue, road, "<${t.nodes[node].name}> $name is not a number")
+    }
+    if !std.f64.is_finite(x) || std.f64.abs(x) > MAX_NUMBER {
+        fail bad(.BadValue, road, "<${t.nodes[node].name}> $name is not finite or above MAX_NUMBER")
+    }
+    x
+}
+
+priv fn integer(t: Tree, node: u64, name: str, road: str) -> i64 fails { Error } {
+    let v = text(t, node, name, road)?
+    try { std.num.parse_i64(v.trim())? } catch {
+        _ => fail bad(.BadValue, road, "<${t.nodes[node].name}> $name is not an integer")
+    }
+}
+
+priv fn contact_at_end(t: Tree, node: u64, road: str) -> bool fails { Error } {
+    let v = text(t, node, "contactPoint", road)?
+    if v != "start" && v != "end" {
+        fail bad(.BadValue, road, "contactPoint is neither start nor end")
+    }
+    v == "end"
+}
+
+/// `a, b, c, d` with their start under `s_name`.
+priv fn poly(t: Tree, node: u64, s_name: str, road: str) -> Poly fails { Error } {
+    Poly {
+        s: number(t, node, s_name, road)?,
+        a: number(t, node, "a", road)?,
+        b: number(t, node, "b", road)?,
+        c: number(t, node, "c", road)?,
+        d: number(t, node, "d", road)?,
+    }
+}
+
+priv fn push_in_order(mut list: Vec<Poly>, p: Poly, road: str) fails { Error } {
+    if !list.is_empty() && p.s < list[list.len() - 1].s {
+        fail bad(.BadValue, road, "records are not in ascending s order")
+    }
+    list.push(p)
+}
+
+priv fn speed(t: Tree, node: u64, road: str) -> Option<f64> fails { Error } {
+    let v = text(t, node, "max", road)?
+    if v == "no limit" || v == "undefined" {
+        return .None
+    }
+    let max = number(t, node, "max", road)?
+    let unit = attribute(t, node, "unit") ?? "m/s"
+    let factor: f64 = if unit == "m/s" {
+        1.0
+    } else if unit == "km/h" {
+        1.0 / 3.6
+    } else if unit == "mph" {
+        0.44704
+    } else {
+        fail bad(.BadValue, road, "unknown speed unit $unit")
+    }
+    if max * factor < 0.1 {
+        fail bad(.BadValue, road, "speed limit is not positive")
+    }
+    .Some(max * factor)
+}
+
+priv fn count_object(t: Tree, node: u64, mut skipped: Map<str, u64>) {
+    let name = t.nodes[node].name.clone()
+    if attribute(t, node, "type") is .Some(kind) && name == "object" {
+        count(mut skipped, "object:$kind")
+    } else {
+        count(mut skipped, name)
+    }
+}
+
+/// A number, or none if it is missing or not one. For what the map can do without: a bad signal
+/// is no reason to turn the file down.
+priv fn loose(t: Tree, node: u64, name: str) -> Option<f64> {
+    let .Some(v) = attribute(t, node, name) else { return .None }
+    let x = try { std.num.parse_f64(v.trim())? } catch {
+        std.Malformed { .. } => return .None
+    }
+    if std.f64.abs(x) <= MAX_NUMBER { .Some(x) } else { .None }
+}
+
+/// Codes of OpenDRIVE itself (lights for vehicles), of the German catalogue, which CARLA uses in
+/// every country, and of the American one.
+priv fn meaning_of(t: Tree, node: u64) -> Option<Meaning> {
+    let kind = attribute(t, node, "type") ?? ""
+    match kind {
+        "1000001" | "1000009" | "1000010" | "1000011" | "1000012" =>
+            if (attribute(t, node, "dynamic") ?? "yes") == "yes" { .Some(.Light) } else { .None },
+        "206" | "R1-1" => .Some(.Sign { sign: .Stop }),
+        "205" | "R1-2" => .Some(.Sign { sign: .Yield }),
+        "301" | "306" => .Some(.Sign { sign: .Priority }),
+        "274" | "R2-1" => {
+            // Some files put the number in `subtype`.
+            let value = loose(t, node, "value") ?? 0.0
+            if value <= 0.0 {
+                value = loose(t, node, "subtype") ?? 0.0
+            }
+            let factor: f64 = match attribute(t, node, "unit") ?? "" {
+                "m/s" => 1.0,
+                "mph" => 0.44704,
+                "km/h" => 1.0 / 3.6,
+                _ => if kind == "R2-1" { 0.44704 } else { 1.0 / 3.6 },
+            }
+            let max_mps = value * factor
+            if max_mps >= 1.0 && max_mps <= 100.0 { .Some(.Limit { max_mps }) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Where on the road `s` is meant to be: none if it is off the road by more than rounding.
+priv fn on_road(s: Option<f64>, length: f64) -> Option<f64> {
+    let .Some(at) = s else { return .None }
+    if at >= -MAX_JOIN && at <= length + MAX_JOIN { .Some(std.f64.clamp(at, 0.0, length)) } else { .None }
+}
+
+priv fn read_signal(t: Tree, node: u64, mut road: Road, mut skipped: Map<str, u64>) {
+    let name = t.nodes[node].name.clone()
+    let kind = attribute(t, node, "type") ?? ""
+    let what = if name == "signal" && !kind.is_empty() { "signal:$kind" } else { name.clone() }
+    let meaning: Option<Meaning> = if name == "signal" { meaning_of(t, node) } else { .None }
+    let place = on_road(loose(t, node, "s"), road.length)
+    let orientation = attribute(t, node, "orientation") ?? "none"
+    let faces = orientation == "+" || orientation == "-" || orientation == "none"
+    if place.is_none() || !faces || (name == "signal" && meaning.is_none()) || (name != "signal" && name != "signalReference")
+        || road.signals.len() >= MAX_ROAD_SIGNALS {
+        count(mut skipped, what)
+        return
+    }
+    let lanes: Vec<(i64, i64)> = []
+    for c in t.nodes[node].children {
+        if t.nodes[c].name == "validity" {
+            let from = loose(t, c, "fromLane") ?? 0.0
+            let to = loose(t, c, "toLane") ?? 0.0
+            lanes.push((std.f64.min(from, to).to_i64(), std.f64.max(from, to).to_i64()))
+        }
+    }
+    road.signals.push(RoadSignal {
+        id: attribute(t, node, "id") ?? "", meaning, s: place ?? 0.0, t: loose(t, node, "t") ?? 0.0,
+        along: orientation != "-", against: orientation != "+", lanes, what,
+    })
+}
+
+priv fn read_controller(t: Tree, node: u64, mut doc: Document) {
+    let signals: Vec<str> = []
+    for c in t.nodes[node].children {
+        if t.nodes[c].name == "control" && attribute(t, c, "signalId") is .Some(id) {
+            signals.push(id)
+        }
+    }
+    doc.controllers.push(Controller {
+        id: attribute(t, node, "id") ?? "", sequence: loose(t, node, "sequence") ?? 0.0, signals,
+    })
+}
+
+priv fn count_element(t: Tree, node: u64, mut skipped: Map<str, u64>) {
+    let name = t.nodes[node].name.clone()
+    if name != "header" {
+        count(mut skipped, name)
+    }
+}
+
+priv fn read_document(t: Tree) -> Document fails { Error } {
+    if t.nodes[0].name != "OpenDRIVE" {
+        fail bad(.Document, "", "root element is not <OpenDRIVE>")
+    }
+    let doc = Document { roads: [], junctions: [], connections: [], controllers: [], sequences: [], skipped: Map.new() }
+    let ids: Set<str> = Set.new()
+    let junctions: Set<str> = Set.new()
+    for c in t.nodes[0].children {
+        let name = t.nodes[c].name.clone()
+        if name == "road" {
+            if doc.roads.len() >= MAX_ROADS {
+                fail bad(.Limit, "", "more than MAX_ROADS roads")
+            }
+            let road = read_road(t, c, mut doc.skipped)?
+            if !ids.insert(road.id.clone()) {
+                fail bad(.Reference, road.id, "two roads share this id")
+            }
+            doc.roads.push(road)
+        } else if name == "junction" {
+            read_junction(t, c, mut doc)?
+            let id = doc.junctions[doc.junctions.len() - 1].clone()
+            if !junctions.insert(id.clone()) {
+                fail bad(.Reference, "", "two junctions share the id $id")
+            }
+        } else if name == "controller" {
+            read_controller(t, c, mut doc)
+        } else {
+            count_element(t, c, mut doc.skipped)
+        }
+    }
+    if doc.roads.is_empty() {
+        fail bad(.Document, "", "no roads")
+    }
+    let left_hand = doc.roads[0].left_hand
+    for r in doc.roads {
+        if r.left_hand != left_hand {
+            fail bad(.MixedRule, r.id, "rule (RHT/LHT) differs from road ${doc.roads[0].id}")
+        }
+    }
+    doc
+}
+
+priv fn read_junction(t: Tree, node: u64, mut doc: Document) fails { Error } {
+    let id = text(t, node, "id", "")?
+    for c in t.nodes[node].children {
+        if t.nodes[c].name == "controller" {
+            if attribute(t, c, "id") is .Some(controller) && loose(t, c, "sequence") is .Some(sequence) {
+                doc.sequences.push((id.clone(), controller, sequence))
+            }
+            continue
+        }
+        if t.nodes[c].name != "connection" {
+            count_element(t, c, mut doc.skipped)
+            continue
+        }
+        // A direct junction (1.7) names a linkedRoad and has no connecting road.
+        let direct = attribute(t, c, "connectingRoad").is_none() && attribute(t, c, "linkedRoad").is_some()
+        let incoming = text(t, c, "incomingRoad", "")?
+        let connecting = text(t, c, if direct { "linkedRoad" } else { "connectingRoad" }, incoming)?
+        let at_end = contact_at_end(t, c, connecting)?
+        let links: Vec<(i64, i64)> = []
+        for l in t.nodes[c].children {
+            if t.nodes[l].name == "laneLink" {
+                links.push((integer(t, l, "from", incoming)?, integer(t, l, "to", connecting)?))
+            } else {
+                count_element(t, l, mut doc.skipped)
+            }
+        }
+        doc.connections.push(Connection { junction: id.clone(), incoming, connecting, at_end, direct, links })
+    }
+    doc.junctions.push(id)
+}
+
+priv fn read_road(t: Tree, node: u64, mut skipped: Map<str, u64>) -> Road fails { Error } {
+    let id = text(t, node, "id", "")?
+    let rule = attribute(t, node, "rule") ?? "RHT"
+    if rule != "RHT" && rule != "LHT" {
+        fail bad(.BadValue, id, "rule is neither RHT nor LHT")
+    }
+    let length = number(t, node, "length", id)?
+    if length <= 0.0 || length > MAX_ROAD_LENGTH {
+        fail bad(.Limit, id, "length is not within (0, MAX_ROAD_LENGTH]")
+    }
+    let junction: Option<str> = match attribute(t, node, "junction") {
+        .Some(j) if j != "-1" && !j.is_empty() => .Some(j),
+        _ => .None,
+    }
+    let road = Road {
+        id: id.clone(), junction, length, left_hand: rule == "LHT", predecessor: .None, successor: .None,
+        speeds: [], geometry: [], offsets: [], elevations: [], superelevations: [], sections: [], signals: [], crosswalks: [], objects: [],
+    }
+    // By lane section.
+    let borders: Vec<(u64, Vec<(i64, Vec<Poly>)>)> = []
+    for c in t.nodes[node].children {
+        let name = t.nodes[c].name.clone()
+        if name == "link" {
+            for l in t.nodes[c].children {
+                let side = t.nodes[l].name.clone()
+                if side == "predecessor" {
+                    road.predecessor = .Some(road_link(t, l, id)?)
+                } else if side == "successor" {
+                    road.successor = .Some(road_link(t, l, id)?)
+                } else {
+                    count_element(t, l, mut skipped)
+                }
+            }
+        } else if name == "type" {
+            let s = number(t, c, "s", id)?
+            let limit: Option<f64> = match first_child(t, c, "speed") {
+                .Some(n) => speed(t, n, id)?,
+                .None => .None,
+            }
+            if !road.speeds.is_empty() && s < road.speeds[road.speeds.len() - 1].s {
+                fail bad(.BadValue, id, "<type> records are not in ascending s order")
+            }
+            road.speeds.push(SpeedFrom { s, limit_mps: limit })
+        } else if name == "planView" {
+            for g in t.nodes[c].children {
+                if t.nodes[g].name == "geometry" {
+                    road.geometry.push(read_geometry(t, g, id)?)
+                } else {
+                    count_element(t, g, mut skipped)
+                }
+            }
+        } else if name == "elevationProfile" || name == "lateralProfile" {
+            for l in t.nodes[c].children {
+                let part = t.nodes[l].name.clone()
+                if name == "elevationProfile" && part == "elevation" {
+                    push_in_order(mut road.elevations, poly(t, l, "s", id)?, id)?
+                } else if name == "lateralProfile" && part == "superelevation" {
+                    push_in_order(mut road.superelevations, poly(t, l, "s", id)?, id)?
+                } else {
+                    count_element(t, l, mut skipped)
+                }
+            }
+        } else if name == "lanes" {
+            for l in t.nodes[c].children {
+                let part = t.nodes[l].name.clone()
+                if part == "laneOffset" {
+                    let p = poly(t, l, "s", id)?
+                    push_in_order(mut road.offsets, p, id)?
+                } else if part == "laneSection" {
+                    let given: Vec<(i64, Vec<Poly>)> = []
+                    road.sections.push(read_section(t, l, id, mut given, mut skipped)?)
+                    if !given.is_empty() {
+                        borders.push((road.sections.len() - 1, given))
+                    }
+                } else {
+                    count_element(t, l, mut skipped)
+                }
+            }
+        } else if name == "signals" {
+            for g in t.nodes[c].children {
+                read_signal(t, g, mut road, mut skipped)
+            }
+        } else if name == "objects" {
+            for o in t.nodes[c].children {
+                let is_crosswalk = t.nodes[o].name == "object" && (attribute(t, o, "type") ?? "").lower() == "crosswalk"
+                if is_crosswalk && on_road(loose(t, o, "s"), length) is .Some(s) && road.crosswalks.len() < MAX_ROAD_SIGNALS {
+                    road.crosswalks.push(s)
+                } else if read_object(t, o, length) is .Some(object) && road.objects.len() < MAX_ROAD_OBJECTS {
+                    road.objects.push(object)
+                    if first_child(t, o, "repeat").is_some() {
+                        count(mut skipped, "object:repeat")
+                    }
+                } else {
+                    count_object(t, o, mut skipped)
+                }
+            }
+        } else {
+            count_element(t, c, mut skipped)
+        }
+    }
+    check_road(road)?
+    for b in borders {
+        let end = if b.0 + 1 < road.sections.len() { road.sections[b.0 + 1].s } else { road.length }
+        widths_from_borders(mut road.sections[b.0], end, road.offsets, b.1)
+    }
+    road
+}
+
+/// Plan view and lane sections cover the road in order.
+priv fn check_road(road: Road) fails { Error } {
+    if road.geometry.is_empty() {
+        fail bad(.Missing, road.id, "no plan view geometry")
+    }
+    if road.sections.is_empty() {
+        fail bad(.Missing, road.id, "no lane section")
+    }
+    let at: f64 = 0.0
+    for i in 0..road.geometry.len() {
+        let g = road.geometry[i]
+        if std.f64.abs(g.s - at) > 0.1 {
+            fail bad(.Geometry, road.id, "plan view s does not follow on from the previous geometry")
+        }
+        if i > 0 {
+            let end = record_pose(road.geometry[i - 1], road.geometry[i - 1].length)
+            if !(std.f64.hypot(end.x - g.x, end.y - g.y) <= MAX_PLAN_JUMP) {
+                fail bad(.Geometry, road.id, "plan view jumps by more than MAX_PLAN_JUMP")
+            }
+        }
+        at = g.s + g.length
+    }
+    if std.f64.abs(at - road.length) > 0.1 {
+        fail bad(.Geometry, road.id, "plan view length differs from the road length")
+    }
+    let last: f64 = -1.0
+    for s in road.sections {
+        if s.s <= last || s.s >= road.length || (last < 0.0 && std.f64.abs(s.s) > 0.001) {
+            fail bad(.BadValue, road.id, "lane sections must start at 0 and ascend within the road")
+        }
+        last = s.s
+    }
+}
+
+priv fn road_link(t: Tree, node: u64, road: str) -> RoadLink fails { Error } {
+    let kind = text(t, node, "elementType", road)?
+    let id = text(t, node, "elementId", road)?
+    if kind == "junction" {
+        RoadLink { junction: true, id, at_end: false }
+    } else if kind == "road" {
+        RoadLink { junction: false, id, at_end: contact_at_end(t, node, road)? }
+    } else {
+        fail bad(.BadValue, road, "elementType is neither road nor junction")
+    }
+}
+
+priv fn read_geometry(t: Tree, node: u64, road: str) -> Geometry fails { Error } {
+    let s = number(t, node, "s", road)?
+    let x = number(t, node, "x", road)?
+    let y = number(t, node, "y", road)?
+    let hdg = number(t, node, "hdg", road)?
+    let length = number(t, node, "length", road)?
+    if length <= 0.0 || length > MAX_ROAD_LENGTH {
+        fail bad(.Limit, road, "geometry length is not within (0, MAX_ROAD_LENGTH]")
+    }
+    if t.nodes[node].children.len() != 1 {
+        fail bad(.Geometry, road, "<geometry> needs exactly one shape")
+    }
+    let c = t.nodes[node].children[0]
+    let name = t.nodes[c].name.clone()
+    let shape: Shape = if name == "line" {
+        .Line
+    } else if name == "arc" {
+        let curvature = number(t, c, "curvature", road)?
+        if std.f64.abs(curvature) * length > MAX_TURN {
+            fail bad(.Limit, road, "arc turns more than MAX_TURN")
+        }
+        .Arc { curvature }
+    } else if name == "spiral" {
+        let start = number(t, c, "curvStart", road)?
+        let end = number(t, c, "curvEnd", road)?
+        if std.f64.max(std.f64.abs(start), std.f64.abs(end)) * length > MAX_TURN {
+            fail bad(.Limit, road, "spiral turns more than MAX_TURN")
+        }
+        .Spiral { start, end }
+    } else if name == "poly3" {
+        .Poly3 {
+            a: number(t, c, "a", road)?, b: number(t, c, "b", road)?,
+            c: number(t, c, "c", road)?, d: number(t, c, "d", road)?,
+        }
+    } else if name == "paramPoly3" {
+        let range = attribute(t, c, "pRange") ?? "normalized"
+        if range != "normalized" && range != "arcLength" {
+            fail bad(.BadValue, road, "pRange is neither normalized nor arcLength")
+        }
+        let u: [f64; 4] = [
+            number(t, c, "aU", road)?, number(t, c, "bU", road)?,
+            number(t, c, "cU", road)?, number(t, c, "dU", road)?,
+        ]
+        let v: [f64; 4] = [
+            number(t, c, "aV", road)?, number(t, c, "bV", road)?,
+            number(t, c, "cV", road)?, number(t, c, "dV", road)?,
+        ]
+        .ParamPoly3 { u, v, normalized: range == "normalized" }
+    } else {
+        fail bad(.Unsupported, road, "unknown plan view shape <$name>")
+    }
+    Geometry { s, x, y, hdg, length, shape }
+}
+
+/// The borders of lanes that have those and no width go to `borders`, with the lane's id.
+priv fn read_section(t: Tree, node: u64, road: str, mut borders: Vec<(i64, Vec<Poly>)>, mut skipped: Map<str, u64>) -> Section fails { Error } {
+    let s = number(t, node, "s", road)?
+    if (attribute(t, node, "singleSide") ?? "false") == "true" {
+        fail bad(.Unsupported, road, "singleSide lane section")
+    }
+    let lanes: Vec<RoadLane> = []
+    let center_marks: Vec<RoadMark> = []
+    for side in t.nodes[node].children {
+        let name = t.nodes[side].name.clone()
+        if name != "left" && name != "right" && name != "center" {
+            count_element(t, side, mut skipped)
+            continue
+        }
+        for c in t.nodes[side].children {
+            if t.nodes[c].name != "lane" {
+                count_element(t, c, mut skipped)
+            } else if name == "center" {
+                for m in t.nodes[c].children {
+                    if t.nodes[m].name == "roadMark" {
+                        read_mark(t, m, mut center_marks, mut skipped)
+                    } else {
+                        count_element(t, m, mut skipped)
+                    }
+                }
+            } else {
+                if lanes.len() >= MAX_SECTION_LANES {
+                    fail bad(.Limit, road, "more than MAX_SECTION_LANES lanes in a section")
+                }
+                let lane = read_lane(t, c, road, mut borders, mut skipped)?
+                if (name == "left") != (lane.id > 0) || lane.id == 0 {
+                    fail bad_lane(.BadValue, road, lane.id, "lane id has the wrong sign for its side")
+                }
+                lanes.push(lane)
+            }
+        }
+    }
+    lanes.sort_by { (a: RoadLane, b: RoadLane) -> Ordering => b.id.cmp(a.id) }
+    let left: u64 = 0
+    for l in lanes {
+        if l.id > 0 {
+            left += 1
+        }
+    }
+    for i in 0..lanes.len() {
+        let want = if i < left { (left - i).to_i64() } else { -((i - left + 1).to_i64()) }
+        if lanes[i].id != want {
+            fail bad_lane(.BadValue, road, lanes[i].id, "lane ids are repeated or leave a gap")
+        }
+    }
+    Section { s, lanes, left, center_marks }
+}
+
+priv fn read_lane(t: Tree, node: u64, road: str, mut borders: Vec<(i64, Vec<Poly>)>, mut skipped: Map<str, u64>) -> RoadLane fails { Error } {
+    let id = integer(t, node, "id", road)?
+    let lane = RoadLane {
+        id, kind: text(t, node, "type", road)?, widths: [], limit_mps: .None, predecessors: [], successors: [], marks: [],
+    }
+    let border: Vec<Poly> = []
+    for c in t.nodes[node].children {
+        let name = t.nodes[c].name.clone()
+        if name == "link" {
+            for l in t.nodes[c].children {
+                let side = t.nodes[l].name.clone()
+                if side == "predecessor" {
+                    lane.predecessors.push(integer(t, l, "id", road)?)
+                } else if side == "successor" {
+                    lane.successors.push(integer(t, l, "id", road)?)
+                } else {
+                    count_element(t, l, mut skipped)
+                }
+            }
+        } else if name == "width" {
+            let p = poly(t, c, "sOffset", road)?
+            push_in_order(mut lane.widths, p, road)?
+        } else if name == "speed" {
+            // shortcut: a lane takes the lowest limit of its section; split lanes if that matters.
+            if speed(t, c, road)? is .Some(limit) {
+                lane.limit_mps = .Some(std.f64.min(lane.limit_mps ?? limit, limit))
+            }
+        } else if name == "border" {
+            let p = poly(t, c, "sOffset", road)?
+            push_in_order(mut border, p, road)?
+        } else if name == "roadMark" {
+            read_mark(t, c, mut lane.marks, mut skipped)
+        } else {
+            count_element(t, c, mut skipped)
+        }
+    }
+    // Where a file has both, the widths count.
+    let first = if !lane.widths.is_empty() { lane.widths[0].s } else if !border.is_empty() { border[0].s } else { std.f64.INFINITY }
+    if first > 0.001 {
+        fail bad_lane(.Missing, road, id, "lane has no <width> or <border> from sOffset 0 on")
+    }
+    if lane.widths.is_empty() {
+        borders.push((id, border))
+    } else {
+        for _ in border {
+            count(mut skipped, "border")
+        }
+    }
+    lane
+}
+
+/// Adds a `<roadMark>` to `marks`. One that cannot be read is counted.
+priv fn read_mark(t: Tree, node: u64, mut marks: Vec<RoadMark>, mut skipped: Map<str, u64>) {
+    let s = loose(t, node, "sOffset") ?? 0.0
+    let after = if marks.is_empty() { 0.0 } else { marks[marks.len() - 1].s }
+    let .Some(kind) = attribute(t, node, "type") else {
+        count(mut skipped, "roadMark")
+        return
+    }
+    if s < after || marks.len() >= MAX_LANE_MARKS {
+        count(mut skipped, "roadMark")
+        return
+    }
+    let usual: f64 = if (attribute(t, node, "weight") ?? "standard") == "bold" { 0.25 } else { 0.12 }
+    let width = loose(t, node, "width") ?? 0.0
+    let mark = RoadMark {
+        s, kind, color: attribute(t, node, "color") ?? "standard", width: if width > 0.0 { width } else { usual }, lines: [],
+    }
+    for c in t.nodes[node].children {
+        if t.nodes[c].name != "type" {
+            count(mut skipped, "roadMark:${t.nodes[c].name}")
+            continue
+        }
+        for l in t.nodes[c].children {
+            let length = loose(t, l, "length") ?? 0.0
+            let space = loose(t, l, "space") ?? 0.0
+            if t.nodes[l].name != "line" || length <= 0.0 || space < 0.0 || mark.lines.len() >= MAX_MARK_LINES {
+                count(mut skipped, "roadMark:line")
+                continue
+            }
+            let own = loose(t, l, "width") ?? loose(t, c, "width") ?? 0.0
+            mark.lines.push(MarkLine {
+                length, space, t: loose(t, l, "tOffset") ?? 0.0, s: std.f64.max(loose(t, l, "sOffset") ?? 0.0, 0.0),
+                width: if own > 0.0 { own } else { mark.width },
+            })
+        }
+    }
+    marks.push(mark)
+}
+
+/// The same curve with `ds` counted from `s`.
+priv fn moved(p: Poly, s: f64) -> Poly {
+    let h = s - p.s
+    Poly {
+        s, a: p.a + h * (p.b + h * (p.c + h * p.d)), b: p.b + h * (2.0 * p.c + 3.0 * h * p.d),
+        c: p.c + 3.0 * h * p.d, d: p.d,
+    }
+}
+
+/// `sign` times the sum of one list and `factor` times another, record by record.
+priv fn combined(a: Vec<Poly>, b: Vec<Poly>, factor: f64, sign: f64) -> Vec<Poly> {
+    let out: Vec<Poly> = []
+    let (i, k): (u64, u64) = (0, 0)
+    while i < a.len() || k < b.len() {
+        let next_a = if i < a.len() { a[i].s } else { std.f64.INFINITY }
+        let next_b = if k < b.len() { b[k].s } else { std.f64.INFINITY }
+        let s = std.f64.min(next_a, next_b)
+        while i < a.len() && a[i].s <= s {
+            i += 1
+        }
+        while k < b.len() && b[k].s <= s {
+            k += 1
+        }
+        let zero = Poly { s, a: 0.0, b: 0.0, c: 0.0, d: 0.0 }
+        let p = if i > 0 { moved(a[i - 1], s) } else { zero }
+        let q = if k > 0 { moved(b[k - 1], s) } else { zero }
+        out.push(Poly {
+            s, a: sign * (p.a + factor * q.a), b: sign * (p.b + factor * q.b),
+            c: sign * (p.c + factor * q.c), d: sign * (p.d + factor * q.d),
+        })
+    }
+    out
+}
+
+/// Gives the lanes with a border a width: from the border further in to their own. A lane offset moves
+/// the centre lane, but not the borders, which are measured from the reference line.
+priv fn widths_from_borders(mut section: Section, end: f64, offsets: Vec<Poly>, borders: Vec<(i64, Vec<Poly>)>) {
+    let center: Vec<Poly> = []
+    for i in std.num.max(records_until(offsets, section.s), 1) - 1..offsets.len() {
+        if offsets[i].s >= end {
+            break
+        }
+        let from = std.f64.max(offsets[i].s, section.s)
+        let p = moved(offsets[i], from)
+        p.s = from - section.s
+        center.push(p)
+    }
+    let left = section.left
+    let sides: [bool; 2] = [true, false]
+    for on_left in sides {
+        let sign: f64 = if on_left { 1.0 } else { -1.0 }
+        // The border so far, to the left of the reference line.
+        let inner = center.clone()
+        let n = if on_left { left } else { section.lanes.len() - left }
+        for k in 0..n {
+            let i = if on_left { left - 1 - k } else { left + k }
+            if section.lanes[i].widths.is_empty() {
+                for b in borders {
+                    if b.0 == section.lanes[i].id {
+                        section.lanes[i].widths = combined(b.1, inner, -1.0, sign)
+                        inner = b.1.clone()
+                    }
+                }
+            } else {
+                inner = combined(inner, section.lanes[i].widths, sign, 1.0)
+            }
+        }
+    }
+}
+
+/// None if it is neither, or lacks what it needs.
+priv fn read_object(t: Tree, node: u64, length: f64) -> Option<RoadObject> {
+    let kind = attribute(t, node, "type") ?? ""
+    let building = kind.lower() == "building"
+    if t.nodes[node].name != "object" || !(building || kind.lower() == "parkingspace") {
+        return .None
+    }
+    let s = on_road(loose(t, node, "s"), length)?
+    let out = RoadObject {
+        building, s, t: loose(t, node, "t")?, heading: loose(t, node, "hdg") ?? 0.0,
+        length: loose(t, node, "length") ?? 0.0, width: loose(t, node, "width") ?? 0.0, outline: [], what: "object:$kind",
+    }
+    let from = first_child(t, node, "outlines") ?? node
+    if first_child(t, from, "outline") is .Some(outline) {
+        for c in t.nodes[outline].children {
+            let on_road = t.nodes[c].name == "cornerRoad"
+            if on_road {
+                out.outline.push(Corner { u: loose(t, c, "s")?, v: loose(t, c, "t")?, on_road })
+            } else if t.nodes[c].name == "cornerLocal" {
+                out.outline.push(Corner { u: loose(t, c, "u")?, v: loose(t, c, "v")?, on_road })
+            }
+        }
+    }
+    let sized = out.length > 0.0 && out.width > 0.0
+    if (building && (out.outline.len() >= 3 || sized)) || (!building && sized) { .Some(out) } else { .None }
+}

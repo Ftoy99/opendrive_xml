@@ -1,0 +1,62 @@
+namespace opendrive_xml
+
+/// The shortest way by relaxing every link until nothing changes.
+fn shortest_slowly(map: LaneMap, from: u64, change: Option<f64>) -> Vec<f64> {
+    let cost = Vec.filled(map.lanes.len(), std.f64.INFINITY)
+    cost[from] = 0.0
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..map.lanes.len() {
+            let ahead = cost[i] + metres_of(map.lanes[i])
+            for next in map.lanes[i].successors {
+                if ahead < cost[next.to_u64()] {
+                    cost[next.to_u64()] = ahead
+                    changed = true
+                }
+            }
+            for side in [map.lanes[i].left, map.lanes[i].right] {
+                if change is .Some(metres) && side is .Some(k) && cost[i] + metres < cost[k.to_u64()] {
+                    cost[k.to_u64()] = cost[i] + metres
+                    changed = true
+                }
+            }
+        }
+    }
+    cost
+}
+
+test "routes are as short as the slow way's, with and without lane changes" {
+    provide { std.sys.Host } {
+        for name in ["junction", "junction_lht", "lights", "twolane", "twolane_lht", "circuit"] {
+            let map = parse(load("$name.xodr")?)?.lane_map(.{})?
+            let changes: [Option<f64>; 3] = [.None, .Some(0.0), .Some(25.0)]
+            for change_metres in changes {
+                for from in 0..map.lanes.len() {
+                    let slow = shortest_slowly(map, from, change_metres)
+                    for to in 0..map.lanes.len() {
+                        let .Some(route) = map.route(from, to, .{ change_metres }) else {
+                            assert slow[to] == std.f64.INFINITY
+                            continue
+                        }
+                        assert route.lanes[0].to_u64() == from && route.lanes[route.lanes.len() - 1].to_u64() == to
+                        let metres = metres_of(map.lanes[to])
+                        let cost: f64 = 0.0
+                        for k in 1..route.lanes.len() {
+                            let lane = map.lanes[route.lanes[k - 1].to_u64()].clone()
+                            if lane.successors.contains(route.lanes[k]) {
+                                metres += metres_of(lane)
+                                cost += metres_of(lane)
+                            } else {
+                                assert change_metres.is_some() && (lane.left == .Some(route.lanes[k]) || lane.right == .Some(route.lanes[k]))
+                                cost += change_metres ?? 0.0
+                            }
+                        }
+                        assert close(cost, slow[to], 1.0e-6) && close(metres, route.metres, 1.0e-6)
+                    }
+                }
+            }
+            assert map.route(map.lanes.len(), 0, .{}).is_none() && map.route(0, map.lanes.len(), .{}).is_none()
+        }
+    }
+}

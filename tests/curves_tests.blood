@@ -1,0 +1,99 @@
+namespace opendrive_xml
+
+fn close(a: f64, b: f64, tolerance: f64) -> bool {
+    std.f64.abs(a - b) <= tolerance
+}
+
+fn record(length: f64, shape: Shape) -> Geometry {
+    Geometry { s: 0.0, x: 0.0, y: 0.0, hdg: 0.0, length, shape }
+}
+
+fn at(g: Geometry, ds: f64, x: f64, y: f64, heading: f64) -> bool {
+    let p = record_pose(g, ds)
+    close(p.x, x, 1.0e-6) && close(p.y, y, 1.0e-6) && close(p.heading, heading, 1.0e-6)
+}
+
+test "line and arc match the analytic points" {
+    let line = Geometry { s: 0.0, x: 1.0, y: 2.0, hdg: std.f64.HALF_PI, length: 10.0, shape: .Line }
+    assert at(line, 4.0, 1.0, 6.0, std.f64.HALF_PI)
+    // Quarter circles of radius 10, turning left and right.
+    let quarter = 5.0 * std.f64.PI
+    assert at(record(quarter, .Arc { curvature: 0.1 }), quarter, 10.0, 10.0, std.f64.HALF_PI)
+    assert at(record(quarter, .Arc { curvature: -0.1 }), quarter, 10.0, -10.0, -std.f64.HALF_PI)
+    assert at(record(quarter, .Arc { curvature: 0.0 }), 3.0, 3.0, 0.0, 0.0)
+}
+
+test "spiral matches Simpson integration with many steps" {
+    let cases: [(f64, f64, f64); 3] = [(0.0, 0.05, 20.0), (0.1, -0.2, 60.0), (-0.3, -0.3, 40.0)]
+    for c in cases {
+        let (k0, k1, length) = c
+        let steps: u64 = 100000
+        let h = length / steps.to_f64()
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for i in 0..=steps {
+            let s = h * i.to_f64()
+            let w: f64 = if i == 0 || i == steps { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 }
+            let turn = k0 * s + 0.5 * (k1 - k0) / length * s * s
+            x += w * h / 3.0 * std.f64.cos(turn)
+            y += w * h / 3.0 * std.f64.sin(turn)
+        }
+        assert at(record(length, .Spiral { start: k0, end: k1 }), length, x, y, 0.5 * (k0 + k1) * length)
+    }
+}
+
+test "poly3 and paramPoly3 are walked by arc length" {
+    let g = record(30.0, .Poly3 { a: 0.0, b: 0.0, c: 0.02, d: 0.0 })
+    let p = record_pose(g, 30.0)
+    assert close(p.y, 0.02 * p.x * p.x, 1.0e-9)
+    // Arc length of the parabola v = 0.02 u^2 up to p.x, in closed form.
+    let w = 0.04 * p.x
+    let root = std.f64.sqrt(1.0 + w * w)
+    assert close((w * root + std.f64.ln(w + root)) / 0.08, 30.0, 1.0e-6)
+
+    let u: [f64; 4] = [0.0, 40.0, 0.0, 0.0]
+    let v: [f64; 4] = [0.0, 0.0, 12.0, -8.0]
+    assert at(record(50.0, .ParamPoly3 { u, v, normalized: true }), 25.0, 20.0, 2.0, std.f64.atan(6.0 / 40.0))
+    // The parabola again, as a parameter that runs along `u` and not along the curve.
+    let along: [f64; 4] = [0.0, p.x, 0.0, 0.0]
+    let up: [f64; 4] = [0.0, 0.0, 0.02 * p.x * p.x, 0.0]
+    for k in 0..=10 {
+        let s = 3.0 * k.to_f64()
+        let q = record_pose(g, s)
+        assert at(record(30.0, .ParamPoly3 { u: along, v: up, normalized: true }), s, q.x, q.y, q.heading)
+    }
+    let straight: [f64; 4] = [0.0, 1.0, 0.0, 0.0]
+    let flat: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    assert at(record(50.0, .ParamPoly3 { u: straight, v: flat, normalized: false }), 25.0, 25.0, 0.0, 0.0)
+    // Both derivatives zero at the start: the direction is still the curve's.
+    let square: [f64; 4] = [0.0, 0.0, 1.0, 0.0]
+    assert at(record(1.0, .ParamPoly3 { u: square, v: square, normalized: true }), 0.0, 0.0, 0.0, 0.25 * std.f64.PI)
+}
+
+test "a point beside a road, and past its ends" {
+    let doc = parse(ring([(0.0, 3.5)]))?
+    let road = doc.roads[0].clone()
+    for k in 0..20 {
+        // The circle of radius 40 round (0, 40), driven leftwards: `t` counts towards its middle.
+        let s = 12.5 * k.to_f64()
+        let p = road.pose_at(s, 3.0)
+        assert close(std.f64.hypot(p.x, p.y - 40.0), 37.0, 1.0e-6) && close(p.heading, s / 40.0, 1.0e-9)
+    }
+    assert road.pose_at(-5.0, 0.0) == road.pose_at(0.0, 0.0)
+    assert road.pose_at(road.length + 5.0, 1.0) == road.pose_at(road.length, 1.0)
+}
+
+test "borders lie where the widths and the offset put them" {
+    provide { std.sys.Host } {
+        let doc = parse(load("lights.xodr")?)?
+        for road in doc.roads {
+            let s = 0.5 * road.length
+            let borders = road.borders_at(s)
+            let section = road.sections[road.section_at(s)].clone()
+            assert borders.len() == section.lanes.len() + 1 && close(borders[section.left], evaluate(road.offsets, s, s), 1.0e-12)
+            for i in 0..section.lanes.len() {
+                assert close(borders[i] - borders[i + 1], evaluate(section.lanes[i].widths, s - section.s, s - section.s), 1.0e-12)
+            }
+        }
+    }
+}

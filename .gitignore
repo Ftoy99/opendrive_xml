@@ -1,0 +1,35 @@
+# What Blood builds
+build/
+.blood/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Maps: often large, and under their own licence
+*.xodr
+!examples/town.xodr
+!tests/data/*.xodr
+
+# Profiles and logs
+*.prof
+*.profraw
+*.profdata
+*.log
+perf.data*
+
+# Editors, systems, local settings
+.idea/
+.vscode/
+.claude/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.env
+.env.*
+
+# Python
+__pycache__/

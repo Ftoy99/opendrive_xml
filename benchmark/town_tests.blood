@@ -1,0 +1,15 @@
+namespace bench
+
+test "the town has something for every benchmark" {
+    let doc = opendrive_xml.parse(town())?
+    // Four corners with 2 ways through, 72 places at the rim with 6, and 324 inside with 12.
+    assert doc.roads.len() == 760 + 4 * 2 + 72 * 6 + 324 * 12 && doc.skipped.is_empty()
+    let map = doc.lane_map(.{})?
+    assert map.lanes.len() == 2 * 760 + 4328 && map.report.cut_lanes == 0
+    assert map.parking.len() == 760 && map.walls.len() == 4 * 760
+    let p = doc.roads[0].pose_at(10.0, -1.0)
+    assert doc.road_index()?.near(doc, p.x, p.y, 20.0)[0].road == 0
+    assert map.route(0, 0, .{}).is_some()
+    let again = opendrive_xml.parse(doc.write()?)?
+    assert again.roads == doc.roads && again.connections == doc.connections
+}

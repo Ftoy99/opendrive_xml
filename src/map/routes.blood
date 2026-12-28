@@ -1,0 +1,91 @@
+/// The shortest way from lane to lane.
+namespace opendrive_xml
+
+@derive(Copy, Eq, Show)
+pub struct RouteOptions {
+    /// Lets the route change to the lane beside, at the cost of that many metres each time. Without, it
+    /// only goes on to successors.
+    pub change_metres: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Route {
+    /// Positions in `LaneMap.lanes`, the first and the last included. Two that lie side by side mean a
+    /// change of lanes.
+    pub lanes: Vec<u32>
+    /// From the start of the first lane to the end of the last. Of lanes side by side, only the last counts.
+    pub metres: f64
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Waiting { key: u64, lane: u32 }
+
+priv fn metres_of(lane: Lane) -> f64 {
+    let total: f64 = 0.0
+    for k in 1..lane.points.len() {
+        let (a, b) = (lane.points[k - 1], lane.points[k])
+        total += std.f64.hypot((b.x - a.x).to_f64(), (b.y - a.y).to_f64())
+    }
+    total
+}
+
+/// The shortest route from the start of one lane to another, or none if there is no way or no such
+/// lane. Lanes for bikes only are never mixed with others.
+pub fn LaneMap.route(map: LaneMap, from: u64, to: u64, options: RouteOptions) -> Option<Route> {
+    let n = map.lanes.len()
+    if from >= n || to >= n {
+        return .None
+    }
+    // The cost to where a lane starts, and the lane before.
+    let cost = Vec.filled(n, std.f64.INFINITY)
+    let before = Vec.filled(n, std.u32.MAX)
+    let queue: std.BinaryHeap<std.Reverse<Waiting>> = std.BinaryHeap.new()
+    cost[from] = 0.0
+    // The bits of a number that is not negative are in its order.
+    queue.push(std.Reverse.new(Waiting { key: 0.0f64.to_bits(), lane: from.to_u32() }))
+    while queue.pop() is .Some(next) {
+        let at = next.value.lane.to_u64()
+        if next.value.key != cost[at].to_bits() {
+            continue
+        }
+        if at == to {
+            break
+        }
+        let lane: view Lane = map.lanes[at]
+        let ahead = cost[at] + metres_of(lane)
+        for s in lane.successors {
+            if ahead < cost[s.to_u64()] {
+                cost[s.to_u64()] = ahead
+                before[s.to_u64()] = at.to_u32()
+                queue.push(std.Reverse.new(Waiting { key: ahead.to_bits(), lane: s }))
+            }
+        }
+        if options.change_metres is .Some(metres) {
+            let aside = cost[at] + std.f64.max(metres, 0.0)
+            let sides: [Option<u32>; 2] = [lane.left, lane.right]
+            for side in sides {
+                if side is .Some(s) && aside < cost[s.to_u64()] {
+                    cost[s.to_u64()] = aside
+                    before[s.to_u64()] = at.to_u32()
+                    queue.push(std.Reverse.new(Waiting { key: aside.to_bits(), lane: s }))
+                }
+            }
+        }
+    }
+    if cost[to] == std.f64.INFINITY {
+        return .None
+    }
+    let lanes: Vec<u32> = [to.to_u32()]
+    let metres = metres_of(map.lanes[to])
+    let at = to
+    while before[at] != std.u32.MAX {
+        let last = at.to_u32()
+        at = before[at].to_u64()
+        lanes.push(at.to_u32())
+        if map.lanes[at].successors.contains(last) {
+            metres += metres_of(map.lanes[at])
+        }
+    }
+    lanes.reverse()
+    .Some(Route { lanes, metres })
+}

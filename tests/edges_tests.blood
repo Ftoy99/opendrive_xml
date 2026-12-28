@@ -1,0 +1,70 @@
+namespace opendrive_xml
+
+/// The slow, simple way to what `clip` does: every point against every quad.
+fn clipped_slowly(quads: Vec<[Xy; 4]>, a: Xy, b: Xy, reach: [f64]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let length = Xy.distance(a, b)
+    let (nx, ny) = ((a.y - b.y) / length, (b.x - a.x) / length)
+    let pieces = (length / EDGE_PIECE).to_u64() + 1
+    let from: Option<u64> = .None
+    for k in 0..=pieces {
+        let open = k < pieces
+        if open {
+            let p = mix(a, b, (k.to_f64() + 0.5) / pieces.to_f64())
+            for d in reach {
+                for e in [0.0f64, EDGE_REACH, -EDGE_REACH] {
+                    for q in quads {
+                        open = open && !inside_quad(q, Xy { x: p.x + d * nx + e * ny, y: p.y + d * ny - e * nx })
+                    }
+                }
+            }
+        }
+        if open && from.is_none() {
+            from = .Some(k)
+        }
+        if !open && from is .Some(first) {
+            let p = mix(a, b, first.to_f64() / pieces.to_f64())
+            let q = mix(a, b, k.to_f64() / pieces.to_f64())
+            out.push(Segment { ax: p.x.to_f32(), ay: p.y.to_f32(), bx: q.x.to_f32(), by: q.y.to_f32() })
+            from = .None
+        }
+    }
+    out
+}
+
+test "outlines are cut open where the slow way cuts them, on random surfaces" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let g = Grid { quads: [], boxes: [], cells: Map.new(), entries: [], first: [], sorted: [], tests: 0, near: [] }
+    let quads: Vec<[Xy; 4]> = []
+    for _ in 0..40 {
+        let middle = Xy { x: rng.range_f64(-20.0, 20.0), y: rng.range_f64(-20.0, 20.0) }
+        let (sin, cos) = std.f64.sin_cos(rng.range_f64(0.0, 7.0))
+        let (u, v) = (rng.range_f64(0.05, 6.0), rng.range_f64(0.05, 3.0))
+        // Not always convex, as at the end of a sharp bend.
+        let skew = rng.range_f64(-1.0, 1.0)
+        let quad: [Xy; 4] = [
+            Xy { x: middle.x - u * cos + v * sin, y: middle.y - u * sin - v * cos },
+            Xy { x: middle.x + u * cos + v * sin + skew, y: middle.y + u * sin - v * cos },
+            Xy { x: middle.x + u * cos - v * sin, y: middle.y + u * sin + v * cos + skew },
+            Xy { x: middle.x - u * cos - v * sin, y: middle.y - u * sin + v * cos },
+        ]
+        Grid.enter(mut g, quad)?
+        quads.push(quad)
+    }
+    Grid.settle(mut g)
+    let cut: u64 = 0
+    for _ in 0..40 {
+        let a = Xy { x: rng.range_f64(-25.0, 25.0), y: rng.range_f64(-25.0, 25.0) }
+        let b = Xy { x: a.x + rng.range_f64(-12.0, 12.0), y: a.y + rng.range_f64(-12.0, 12.0) }
+        for ahead in [false, true] {
+            let both: [f64; 2] = [EDGE_REACH, MAX_JOIN + EDGE_REACH]
+            let reach = both[0..if ahead { 2 } else { 1 }]
+            let fast: Vec<Segment> = []
+            clip(mut g, a, b, reach, mut fast)?
+            let slow = clipped_slowly(quads, a, b, reach)
+            assert fast == slow
+            cut += if slow.len() != 1 { 1 } else { 0 }
+        }
+    }
+    assert cut > 0
+}

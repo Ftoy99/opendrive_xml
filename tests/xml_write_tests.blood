@@ -1,0 +1,77 @@
+namespace opendrive_xml
+
+/// Whether both hold the same, `skipped` aside.
+fn same_document(a: Document, b: Document) -> bool {
+    a.roads == b.roads && a.junctions == b.junctions && a.connections == b.connections && a.controllers == b.controllers
+        && a.sequences == b.sequences
+}
+
+test "what is written reads back as the same document and map" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let accepted: u64 = 0
+        for name in ["circuit", "circuit_lht", "junction", "junction_lht", "lights", "lights_lht", "sections", "sections_lht", "twolane", "twolane_lht"] {
+            let plain = load("$name.xodr")?
+            for changes in 0u64..3 {
+                let .Ok(doc) = try parse(mutate(plain, mut rng, changes)) else { continue }
+                let again = parse(doc.write()?)?
+                assert same_document(doc, again)
+                accepted += 1
+                let .Ok(map) = try doc.lane_map(.{}) else { continue }
+                let other = again.lane_map(.{})?
+                assert map.lanes == other.lanes && map.marks == other.marks && map.road_edges == other.road_edges
+                    && map.parking == other.parking && map.walls == other.walls
+            }
+        }
+        assert accepted >= 10
+    }
+}
+
+test "all that a document holds is written" {
+    provide { std.sys.Host } {
+        let marks = "<roadMark sOffset=\"0\" type=\"solid\" color=\"white\" width=\"0.15\"/><roadMark sOffset=\"20\" type=\"broken\" weight=\"bold\" color=\"yellow\"><type name=\"b\" width=\"0.2\"><line length=\"3\" space=\"6\" tOffset=\"0.1\" sOffset=\"1\"/><line length=\"0\" space=\"6\" tOffset=\"0.1\" sOffset=\"1\"/></type></roadMark><roadMark sOffset=\"10\" type=\"solid\"/>"
+        let road = deck("a &amp; &quot;b&quot;", 0.3, "${elevation(2.0, 0.05)}<lateralProfile><superelevation s=\"3\" a=\"0.1\" b=\"0\" c=\"0\" d=\"0\"/></lateralProfile>")
+        let text = road.replace("d=\"0\"/></lane></right>", "d=\"0\"/>$marks<speed sOffset=\"0\" max=\"30\" unit=\"mph\"/></lane></right>").replace("<laneSection s=\"0\">", "<laneSection s=\"0\"><center><lane id=\"0\"><roadMark sOffset=\"0\" type=\"solid solid\"/></lane></center>")
+        let doc = parse("<OpenDRIVE>${text.replace("length=\"100\"><planView>", "length=\"100\" junction=\"7\"><planView>")}</OpenDRIVE>")?
+        let r = doc.roads[0].clone()
+        assert r.id == "a & \"b\"" && r.junction == .Some("7") && r.superelevations.len() == 1
+        let section = r.sections[0].clone()
+        assert section.center_marks.len() == 1 && section.center_marks[0].kind == "solid solid" && section.center_marks[0].width == 0.12
+        let read = section.lanes[1].marks.clone()
+        assert read.len() == 2 && read[0].kind == "solid" && read[0].color == "white" && read[0].width == 0.15 && read[0].lines.is_empty()
+        assert read[1].s == 20.0 && read[1].width == 0.25 && read[1].lines.len() == 1
+        assert read[1].lines[0] == MarkLine { length: 3.0, space: 6.0, t: 0.1, s: 1.0, width: 0.2 }
+        // A line of no length, and a mark that starts before the one ahead of it.
+        assert doc.skipped.lookup("roadMark:line") == .Some(1) && doc.skipped.lookup("roadMark") == .Some(1)
+        assert same_document(doc, parse(doc.write()?)?)
+        doc.roads[0].length = std.f64.NAN
+        assert (try doc.write()).is_err()
+        doc.roads[0].length = 100.0
+        doc.roads[0].id = "\u{1}"
+        assert (try doc.write()).is_err()
+    }
+}
+
+test "a changed signal or object is written as what it is now" {
+    let object = "<objects><object type=\"Building\" s=\"5\" t=\"9\" length=\"5\" width=\"3\"/></objects>"
+    let signal = "<signal id=\"1\" type=\"R1-1\" s=\"5\" t=\"1\" orientation=\"+\"/>"
+    let doc = parse(one_road("$object<signals>$signal</signals>", ""))?
+    assert doc.write()?.contains("type=\"R1-1\"") && doc.write()?.contains("type=\"Building\"")
+    let meanings: [Meaning; 5] = [.Light, .Sign { sign: .Yield }, .Sign { sign: .Priority }, .Sign { sign: .Stop }, .Limit { max_mps: 10.0 }]
+    for meaning in meanings {
+        doc.roads[0].signals[0].meaning = .Some(meaning)
+        doc.roads[0].objects[0].building = !doc.roads[0].objects[0].building
+        let road = parse(doc.write()?)?.roads[0].clone()
+        assert road.signals.len() == 1 && road.signals[0].meaning == .Some(meaning)
+        assert road.objects[0].building == doc.roads[0].objects[0].building
+    }
+}
+
+test "junction ids are there once" {
+    let road = one_road("", "").replace("</OpenDRIVE>", "")
+    assert error_kind("$road<junction id=\"j\"/><junction id=\"j\"/></OpenDRIVE>") == .Some(.Reference)
+    let doc = parse("$road<junction id=\"j\"/></OpenDRIVE>")?
+    assert parse(doc.write()?)?.junctions == ["j"]
+    doc.sequences.push(("k", "c", 1.0))
+    assert (try doc.write()).is_err()
+}

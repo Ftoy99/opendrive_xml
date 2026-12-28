@@ -1,0 +1,84 @@
+/// Parking lanes, parking spaces and buildings.
+namespace opendrive_xml
+
+/// The same angle within half a turn.
+fn wrapped(a: f32) -> f32 {
+    a - std.f32.TAU * std.f32.round(a / std.f32.TAU)
+}
+
+/// `circuit.xodr` with a parking lane of `width` beside its lane, and `objects`.
+fn parked_file(left_hand: bool, width: f64, objects: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("tests/data/${if left_hand { "circuit_lht" } else { "circuit" }}.xodr")?
+    let id: i64 = if left_hand { 2 } else { -2 }
+    let lane = "<lane id=\"$id\" type=\"parking\"><width sOffset=\"0\" a=\"$width\" b=\"0\" c=\"0\" d=\"0\"/></lane>"
+    if left_hand {
+        text = text.replace("<left>", "<left>$lane")
+    } else {
+        text = text.replace("</right>", "$lane</right>")
+    }
+    text.replace("</lanes>", "</lanes><objects>$objects</objects>")
+}
+
+test "a parking lane has a place every 6 m, in the middle of the lane and along traffic, both sides" {
+    provide { std.sys.Host } {
+        let right = import(parked_file(false, 2.2, "")?)?
+        let left = import(parked_file(true, 2.2, "")?)?
+        for out in [right.clone(), left.clone()] {
+            let m: view LaneMap = out
+            // 276 m between the ends' 5 m.
+            assert m.parking.len() == 46 && skipped(out.report, "lane:parking") == 0
+            let side: f32 = if m.left_hand { 1.0 } else { -1.0 }
+            for p in m.parking {
+                let q = pose_on(m, 0, nearest_on(m, 0, p.x.to_f64(), p.y.to_f64()))
+                let (sin, cos) = std.f32.sin_cos(q.heading)
+                assert std.f32.abs(cos * (p.y - q.y) - sin * (p.x - q.x) - side * 2.85) < 0.05
+                assert std.f32.abs(wrapped(p.heading - q.heading)) < 0.05
+            }
+        }
+        for k in 0..46u64 {
+            let (a, b) = (right.parking[k], left.parking[k])
+            assert std.f32.hypot(a.x - b.x, a.y + b.y) < 0.001 && std.f32.abs(wrapped(a.heading + b.heading)) < 0.001
+        }
+        // Too narrow for a car.
+        let narrow = import(parked_file(false, 1.5, "")?)?
+        assert narrow.parking.is_empty() && skipped(narrow.report, "lane:parking") == 1
+    }
+}
+
+test "parking spaces take the place of the parking lane, buildings become walls, bad objects are counted, both sides" {
+    provide { std.sys.Host } {
+        for left_hand in [false, true] {
+            let m: f64 = if left_hand { -1.0 } else { 1.0 }
+            // At s = 50 the road is straight at y = 4, eastwards. The lane is 3.5 m wide.
+            let objects = "<object id=\"1\" type=\"parkingSpace\" s=\"50\" t=\"${-4.6 * m}\" hdg=\"0\" length=\"5.5\" width=\"2.2\"/>
+                <object id=\"2\" type=\"parkingSpace\" s=\"54\" t=\"${-6.2 * m}\" hdg=\"0\" length=\"2.5\" width=\"5\"/>
+                <object id=\"3\" type=\"parkingSpace\" s=\"50\" t=\"${-3.0 * m}\" hdg=\"0\" length=\"5.5\" width=\"2.2\"/>
+                <object id=\"4\" type=\"parkingSpace\" s=\"50\" t=\"${-4.6 * m}\" length=\"3\" width=\"2.2\"/>
+                <object id=\"5\" type=\"parkingSpace\" s=\"50\" t=\"${-4.6 * m}\"/>
+                <object id=\"6\" type=\"building\" s=\"50\" t=\"${-20.0 * m}\" hdg=\"0\" length=\"10\" width=\"6\"><repeat s=\"50\" length=\"40\" distance=\"20\"/></object>
+                <object id=\"7\" type=\"building\" s=\"50\" t=\"${10.0 * m}\" hdg=\"0\"><outlines><outline>
+                  <cornerLocal u=\"0\" v=\"0\"/><cornerLocal u=\"4\" v=\"0\"/><cornerLocal u=\"0\" v=\"${3.0 * m}\"/></outline></outlines></object>
+                <object id=\"8\" type=\"building\" s=\"50\" t=\"${10.0 * m}\" hdg=\"x\"/>
+                <object id=\"9\" type=\"tree\" s=\"50\" t=\"9\"/>"
+            let out = import(parked_file(left_hand, 2.2, objects)?)?
+            let side = m.to_f32()
+            let x: f32 = 49.761
+            let spots = out.parking
+            assert spots.len() == 2
+            assert std.f32.hypot(spots[0].x - x, side * spots[0].y + 0.6) < 0.01 && std.f32.abs(spots[0].heading) < 0.001
+            assert std.f32.hypot(spots[1].x - x - 4.0, side * spots[1].y + 2.2) < 0.01
+            assert std.f32.abs(std.f32.abs(spots[1].heading) - 0.5 * std.f32.PI) < 0.001
+            assert skipped(out.report, "object:parkingSpace") == 3
+            assert skipped(out.report, "object:repeat") == 1
+            assert skipped(out.report, "object:building") == 1 && skipped(out.report, "object:tree") == 1
+            let walls = out.walls
+            assert walls.len() == 7
+            for w in walls[0..4] {
+                assert std.f32.abs(std.f32.abs(w.ax - x) - 5.0) < 0.01 && std.f32.abs(std.f32.abs(side * w.ay + 16.0) - 3.0) < 0.01
+                assert std.f32.abs(w.ax - w.bx) < 0.01 || std.f32.abs(w.ay - w.by) < 0.01
+            }
+            assert std.f32.hypot(walls[5].ax - x - 4.0, side * walls[5].ay - 14.0) < 0.01
+            assert std.f32.hypot(walls[5].bx - x, side * walls[5].by - 17.0) < 0.01
+        }
+    }
+}

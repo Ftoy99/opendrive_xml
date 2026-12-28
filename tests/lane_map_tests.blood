@@ -1,0 +1,781 @@
+namespace opendrive_xml
+
+/// Reads a file and builds the map of its connected part. All lanes must make a map too.
+fn import(text: str) -> LaneMap fails { Error } {
+    let doc = parse(text)?
+    let all = doc.lane_map(.{})?
+    let connected = doc.lane_map(MapOptions { connected_only: true })?
+    if all.report.cut_lanes != 0 || all.lanes.len() < connected.lanes.len() {
+        fail bad(.Geometry, "", "lanes are missing from the map of all lanes")
+    }
+    connected
+}
+
+fn load(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/data/$name")?
+}
+
+fn lane_length(m: LaneMap, lane: u64) -> f32 {
+    let total: f32 = 0.0
+    for k in 1..m.lanes[lane].points.len() {
+        let (a, b) = (point(m, lane, k - 1), point(m, lane, k))
+        total += std.f32.hypot(b.x - a.x, b.y - a.y)
+    }
+    total
+}
+
+/// Point and direction of travel `s` metres along a lane.
+fn pose_on(m: LaneMap, lane: u64, s: f32) -> Pose {
+    let left = s
+    let pose = Pose { x: 0.0, y: 0.0, heading: 0.0 }
+    for k in 1..m.lanes[lane].points.len() {
+        let (a, b) = (point(m, lane, k - 1), point(m, lane, k))
+        let length = std.f32.hypot(b.x - a.x, b.y - a.y)
+        let t = std.f32.min(left / length, 1.0)
+        pose = Pose { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, heading: std.f32.atan2(b.y - a.y, b.x - a.x) }
+        if left <= length {
+            break
+        }
+        left -= length
+    }
+    pose
+}
+
+fn point(m: LaneMap, lane: u64, k: u64) -> Point {
+    m.lanes[lane].points[k]
+}
+
+fn near(p: Point, x: f32, y: f32, tolerance: f32) -> bool {
+    std.f32.hypot(p.x - x, p.y - y) <= tolerance
+}
+
+/// Distance from (x, y) to a lane's polyline.
+fn off_lane(m: LaneMap, lane: u64, x: f64, y: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for k in 1..m.lanes[lane].points.len() {
+        let a = point(m, lane, k - 1)
+        let b = point(m, lane, k)
+        let from: Xy = Xy { x: a.x.to_f64(), y: a.y.to_f64() }
+        let to = Xy { x: b.x.to_f64(), y: b.y.to_f64() }
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let length = dx * dx + dy * dy
+        let t = if length > 0.0 { std.f64.clamp(((x - from.x) * dx + (y - from.y) * dy) / length, 0.0, 1.0) } else { 0.0 }
+        let on = mix(from, to, t)
+        best = std.f64.min(best, std.f64.hypot(x - on.x, y - on.y))
+    }
+    best
+}
+
+test "every geometry type: the lane follows the curve within the stated deviation, both sides" {
+    provide { std.sys.Host } {
+        let files: [(str, f64); 2] = [("circuit.xodr", -1.75), ("circuit_lht.xodr", 1.75)]
+        for f in files {
+            let text = load(f.0)?
+            let out = import(text)?
+            let m = out
+            assert m.lanes.len() == 1 && out.report.cut_lanes == 0
+            let road = parse(text)?.roads[0].clone()
+            assert road.geometry.len() == 10
+            for g in road.geometry {
+                for k in 0..=200 {
+                    let p = record_pose(g, g.length * k.to_f64() / 200.0)
+                    let (sin, cos) = std.f64.sin_cos(p.heading)
+                    assert off_lane(m, 0, p.x - sin * f.1, p.y + cos * f.1) <= MAX_DEVIATION + 0.001
+                }
+            }
+            // The half-turn symmetry of the circuit closes it; the S-bend ends 4 m to the side.
+            let n = m.lanes[0].points.len()
+            assert point(m, 0, 0) == point(m, 0, n - 1)
+            let side: f32 = if m.left_hand { -1.0 } else { 1.0 }
+            assert near(point(m, 0, 0), 0.0, -1.75 * side, 0.001)
+            assert off_lane(m, 0, 40.0, side.to_f64() * 2.25) < 0.02
+            // Sampled by deviation: straights get long steps, bends short ones.
+            let shortest = std.f32.INFINITY
+            let longest: f32 = 0.0
+            for k in 1..n {
+                let a = point(m, 0, k - 1)
+                let b = point(m, 0, k)
+                shortest = std.f32.min(shortest, std.f32.hypot(b.x - a.x, b.y - a.y))
+                longest = std.f32.max(longest, std.f32.hypot(b.x - a.x, b.y - a.y))
+            }
+            assert longest > 9.0 && shortest < 2.0
+        }
+    }
+}
+
+fn side(px: f32, py: f32, qx: f32, qy: f32, rx: f32, ry: f32) -> f32 {
+    (qx - px) * (ry - py) - (qy - py) * (rx - px)
+}
+
+/// Proper crossing of two segments.
+fn crosses(ax: f32, ay: f32, bx: f32, by: f32, e: Segment) -> bool {
+    side(ax, ay, bx, by, e.ax, e.ay) * side(ax, ay, bx, by, e.bx, e.by) < 0.0
+        && side(e.ax, e.ay, e.bx, e.by, ax, ay) * side(e.ax, e.ay, e.bx, e.by, bx, by) < 0.0
+}
+
+fn hits(m: LaneMap, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    for e in m.road_edges {
+        if crosses(ax, ay, bx, by, e) {
+            return true
+        }
+    }
+    false
+}
+
+/// No edge comes within 1.2 m of either side of any lane, and no lane runs through one.
+fn assert_lanes_clear(m: LaneMap) needs { std.test.Asserts } {
+    for i in 0..m.lanes.len() {
+        let length = lane_length(m, i)
+        let steps = (length / 0.5).to_u64() + 1
+        for k in 0..=steps {
+            let p = pose_on(m, i, length * k.to_f32() / steps.to_f32())
+            let (sin, cos) = std.f32.sin_cos(p.heading)
+            if hits(m, p.x - 1.2 * sin, p.y + 1.2 * cos, p.x + 1.2 * sin, p.y - 1.2 * cos) {
+                std.test.fail_msg("road edge in lane $i at ${p.x}, ${p.y}")
+            }
+        }
+    }
+}
+
+fn successors(m: LaneMap, lane: u64) -> u64 {
+    m.lanes[lane].successors.len()
+}
+
+/// The LHT file is the mirror of the RHT one, so the maps must mirror each other.
+fn assert_mirrored(a: LaneMap, b: LaneMap) needs { std.test.Asserts } {
+    assert !a.left_hand && b.left_hand
+    assert a.lanes.len() == b.lanes.len()
+    assert a.road_edges.len() == b.road_edges.len()
+    for i in 0..a.lanes.len() {
+        assert a.lanes[i].points.len() == b.lanes[i].points.len()
+        assert successors(a, i) == successors(b, i)
+    }
+    for i in 0..a.lanes.len() {
+        for k in 0..a.lanes[i].points.len() {
+            let p = point(a, i, k)
+            assert near(point(b, i, k), p.x, -p.y, 0.002)
+        }
+    }
+    for e in a.road_edges {
+        let found = for o in b.road_edges {
+            // Edges have the road on their right, so the mirrored one runs the other way.
+            if std.f32.hypot(o.bx - e.ax, o.by + e.ay) < 0.002 && std.f32.hypot(o.ax - e.bx, o.ay + e.by) < 0.002 {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found
+    }
+}
+
+test "diverge and merge junctions, both sides" {
+    provide { std.sys.Host } {
+        let right = import(load("junction.xodr")?)?
+        let left = import(load("junction_lht.xodr")?)?
+        assert right.report.lanes == 8 && right.report.cut_lanes == 0 && right.report.junctions == 2
+        assert right.report.default_limit_lanes == 8
+        // Road 1 (lane 0) splits; road 4 (the last) has two ways into it.
+        assert successors(right, 0) == 2
+        let into: u64 = 0
+        for lane in right.lanes {
+            into += if lane.successors.contains(7) { 1 } else { 0 }
+        }
+        assert into == 2
+        assert_lanes_clear(right)
+        assert_lanes_clear(left)
+        assert_mirrored(right, left)
+        assert sharpest(right) < 0.15 && sharpest(left) < 0.15
+        // The edges still enclose the road: 3 m either side of road 1 there is one.
+        assert hits(right, -23.0, -1.75, -23.0, 2.0) && hits(right, -23.0, -1.75, -23.0, -5.0)
+    }
+}
+
+test "two lanes: neighbours, lane swaps in the junction, both sides" {
+    provide { std.sys.Host } {
+        let right = import(load("twolane.xodr")?)?
+        let left = import(load("twolane_lht.xodr")?)?
+        assert right.report.lanes == 8 && right.report.cut_lanes == 0
+        // Lanes 0 and 1 are road 1, inner and outer.
+        assert right.lanes[0].right == .Some(1) && right.lanes[0].left == .None
+        assert right.lanes[1].left == .Some(0) && right.lanes[1].right == .None
+        assert left.lanes[0].left == .Some(1) && left.lanes[0].right == .None
+        assert left.lanes[1].right == .Some(0)
+        assert successors(right, 0) == 2 && successors(right, 1) == 2
+        assert_lanes_clear(right)
+        assert_lanes_clear(left)
+        assert_mirrored(right, left)
+        assert sharpest(right) < 0.15 && sharpest(left) < 0.15
+        // Road 1 starts at x = 0, junction 100 covers x = 40 to 80, all of it from y = -7 to 0.
+        assert edges_within(right, 0.0, -6.85, 80.0, -0.15) == 0
+        assert edges_within(left, 0.0, 0.15, 80.0, 6.85) == 0
+        assert hits(right, 60.1, -1.0, 60.1, 1.0) && hits(right, 60.1, -6.0, 60.1, -8.0)
+    }
+}
+
+/// Road edges that come into a box.
+fn edges_within(m: LaneMap, x0: f32, y0: f32, x1: f32, y1: f32) -> u64 {
+    let found: u64 = 0
+    for e in m.road_edges {
+        for k in 0..=10 {
+            let t = k.to_f32() / 10.0
+            let x = e.ax + (e.bx - e.ax) * t
+            let y = e.ay + (e.by - e.ay) * t
+            if x > x0 && x < x1 && y > y0 && y < y1 {
+                found += 1
+                break
+            }
+        }
+    }
+    found
+}
+
+/// Largest turn from one lane segment to the next, also from a lane's last to a successor's first.
+fn sharpest(m: LaneMap) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..m.lanes.len() {
+        let n = m.lanes[i].points.len()
+        for k in 2..n {
+            worst = std.f32.max(worst, turn(point(m, i, k - 2), point(m, i, k - 1), point(m, i, k)))
+        }
+        for s in 0..successors(m, i) {
+            let next = m.lanes[i].successors[s].to_u64()
+            worst = std.f32.max(worst, turn(point(m, i, n - 2), point(m, i, n - 1), point(m, next, 1)))
+        }
+    }
+    worst
+}
+
+fn turn(a: Point, b: Point, c: Point) -> f32 {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let vx = c.x - b.x
+    let vy = c.y - b.y
+    std.f32.abs(std.f32.atan2(ux * vy - uy * vx, ux * vx + uy * vy))
+}
+
+fn skipped(r: Report, what: str) -> u64 {
+    for s in r.skipped {
+        if s.what == what {
+            return s.count
+        }
+    }
+    0
+}
+
+/// Distance from the centre of the circle of `sections.xodr`.
+fn radius(p: Point) -> f32 {
+    std.f32.hypot(p.x, p.y - 40.0)
+}
+
+test "lane sections, widths, lane offset, speed limits, dead ends and the report" {
+    provide { std.sys.Host } {
+        let out = import(load("sections.xodr")?)?
+        let left = import(load("sections_lht.xodr")?)?
+        assert_mirrored(out, left)
+        assert left.report.lanes == 3 && left.report.cut_lanes == 4
+        assert sharpest(out) < 0.15 && sharpest(left) < 0.15
+        let m = out.clone()
+        let r = out.report
+        // Beside the shoulder (s = 0 to 80, outside at t = -5.5) the edge is the shoulder's.
+        assert across(m, 40.0, 38.0, 45.0) == 0 && across(m, 40.0, 45.4, 45.6) == 1
+        // The pocket lane (s = 80 to 160, outside at t = -6.5 and -6.5 at its end) is walled off
+        // at both ends: 1 m beyond the shoulder at its start, all 3 m at its end.
+        assert along(m, 79.0, 81.0, 45.0) == 0 && along(m, 79.0, 81.0, 46.0) == 1
+        assert along(m, 159.0, 161.0, 43.0) == 0
+        assert along(m, 159.0, 161.0, 43.7) == 1 && along(m, 159.0, 161.0, 46.3) == 1
+        // Kept: lane -1 of the three sections. Cut: three left lanes and a pocket lane.
+        assert r.lanes == 3 && r.cut_lanes == 4
+        assert close(r.cut_metres, 80.0 * std.f64.PI * 38.5 / 40.0 + 80.0 * 43.5 / 40.0, 8.0)
+        assert m.lanes[0].right == .None && m.lanes[1].right == .None
+        // Circle of radius 40 around (0, 40); `t` is the lane centre, left of the reference line.
+        assert std.f32.abs(radius(point(m, 0, 0)) - 41.75) < 0.02
+        assert std.f32.abs(radius(point(m, 1, m.lanes[1].points.len() - 1)) - (40.0 - 1.0 + 2.25)) < 0.02
+        assert m.lanes[0].width_metres == 3.5 && m.lanes[1].width_metres > 3.6 && m.lanes[1].width_metres < 4.4
+        assert std.f32.abs(m.lanes[0].limit_mps - 50.0 / 3.6) < 0.001
+        assert std.f32.abs(m.lanes[2].limit_mps - 13.4112) < 0.001
+        assert r.default_limit_lanes == 0
+        assert skipped(r, "signal") == 2 && skipped(r, "object:pole") == 1
+        assert skipped(r, "elevation") == 0 && skipped(r, "object:crosswalk") == 0
+        // The crosswalk at s = 10, on the kept lane.
+        for m in [out.marks, left.marks] {
+            assert m.len() == 1 && m[0].kind == .Crossing && m[0].at.len() == 1 && m[0].at[0].lane == 0
+            assert std.f32.abs(m[0].at[0].metres - 10.0 * 41.75 / 40.0) < 0.05
+        }
+        assert skipped(r, "lane:shoulder") == 1 && skipped(r, "lane:sidewalk") == 1
+    }
+}
+
+/// The point `s` metres along the circle of `sections.xodr`, on the given radius.
+fn on_ring(s: f64, radius: f64) -> Xy {
+    let (sin, cos) = std.f64.sin_cos(s / 40.0)
+    Xy { x: radius * sin, y: 40.0 - radius * cos }
+}
+
+fn edges_between(m: LaneMap, a: Xy, b: Xy) -> u64 {
+    let found: u64 = 0
+    for e in m.road_edges {
+        if crosses(a.x.to_f32(), a.y.to_f32(), b.x.to_f32(), b.y.to_f32(), e) {
+            found += 1
+        }
+    }
+    found
+}
+
+/// Edges met going outwards at `s` from one radius to another.
+fn across(m: LaneMap, s: f64, from: f64, to: f64) -> u64 {
+    edges_between(m, on_ring(s, from), on_ring(s, to))
+}
+
+/// Edges met going along the circle.
+fn along(m: LaneMap, from: f64, to: f64, radius: f64) -> u64 {
+    edges_between(m, on_ring(from, radius), on_ring(to, radius))
+}
+
+/// A circle of radius 40 that closes on itself, in the given lane sections of one lane.
+fn ring(sections: [(f64, f64)]) -> str {
+    let out = "<OpenDRIVE><road id=\"r\" length=\"251.32741229\"><link><predecessor elementType=\"road\" elementId=\"r\" contactPoint=\"end\"/><successor elementType=\"road\" elementId=\"r\" contactPoint=\"start\"/></link><planView><geometry s=\"0\" x=\"0\" y=\"0\" hdg=\"0\" length=\"251.32741229\"><arc curvature=\"0.025\"/></geometry></planView><lanes>"
+    for s in sections {
+        out.push("<laneSection s=\"${s.0}\"><right><lane id=\"-1\" type=\"driving\"><link><predecessor id=\"-1\"/><successor id=\"-1\"/></link><width sOffset=\"0\" a=\"${s.1}\" b=\"0\" c=\"0\" d=\"0\"/></lane></right></laneSection>")
+    }
+    out.push("</lanes></road></OpenDRIVE>")
+    out
+}
+
+// Files made here for either driving side. `m` is 1 for right-hand traffic; -1 mirrors the file,
+// left-hand traffic included. Lane ids, y, curvature and offsets are given for the first.
+
+fn lane_text(m: i64, id: i64, kind: str, widths: [(f64, f64)], from: i64, to: i64) -> str {
+    let out = "<lane id=\"${id * m}\" type=\"$kind\"><link><predecessor id=\"${from * m}\"/><successor id=\"${to * m}\"/></link>"
+    for w in widths {
+        out.push("<width sOffset=\"${w.0}\" a=\"${w.1}\" b=\"0\" c=\"0\" d=\"0\"/>")
+    }
+    out.push("</lane>")
+    out
+}
+
+fn driving(m: i64, id: i64, from: i64, to: i64) -> str {
+    let width: [(f64, f64); 1] = [(0.0, 3.5)]
+    lane_text(m, id, "driving", width[0..1], from, to)
+}
+
+fn unlinked(m: i64, id: i64) -> str {
+    "<lane id=\"${id * m}\" type=\"driving\"><width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane>"
+}
+
+/// `inner` holds the lanes with negative ids before mirroring, `other` those with positive ones.
+fn section_text(m: i64, s: f64, inner: str, other: str) -> str {
+    let (right, left): (str, str) = if m > 0 { (inner.clone(), other.clone()) } else { (other.clone(), inner.clone()) }
+    "<laneSection s=\"$s\"><left>$left</left><right>$right</right></laneSection>"
+}
+
+fn offset_text(m: i64, s: f64, a: f64) -> str {
+    "<laneOffset s=\"$s\" a=\"${a * m.to_f64()}\" b=\"0\" c=\"0\" d=\"0\"/>"
+}
+
+fn geometry_text(m: i64, s: f64, x: f64, y: f64, hdg: f64, length: f64, curvature: f64) -> str {
+    let f = m.to_f64()
+    "<geometry s=\"$s\" x=\"$x\" y=\"${y * f}\" hdg=\"${hdg * f}\" length=\"$length\"><arc curvature=\"${curvature * f}\"/></geometry>"
+}
+
+fn road_text(m: i64, id: str, length: f64, links: str, plan: str, lanes: str) -> str {
+    let rule = if m > 0 { "RHT" } else { "LHT" }
+    "<road id=\"$id\" rule=\"$rule\" length=\"$length\"><link>$links</link><planView>$plan</planView><lanes>$lanes</lanes></road>"
+}
+
+const RING: f64 = 251.32741229
+
+/// The circle of `ring`, less the last `gap` metres.
+fn circle(m: i64, gap: f64, lanes: str) -> str {
+    let links = "<predecessor elementType=\"road\" elementId=\"r\" contactPoint=\"end\"/><successor elementType=\"road\" elementId=\"r\" contactPoint=\"start\"/>"
+    road_text(m, "r", RING - gap, links, geometry_text(m, 0.0, 0.0, 0.0, 0.0, RING - gap, 0.025), lanes)
+}
+
+/// Both files, checked to be each other's mirror image. Returns the right-hand one.
+fn both(right: str, left: str) -> LaneMap needs { std.test.Asserts } fails { Error } {
+    let a = import("<OpenDRIVE>$right</OpenDRIVE>")?
+    let b = import("<OpenDRIVE>$left</OpenDRIVE>")?
+    assert a.report.cut_lanes == b.report.cut_lanes && a.report.skipped == b.report.skipped
+    assert_mirrored(a, b)
+    assert_lanes_clear(a)
+    assert_lanes_clear(b)
+    a
+}
+
+/// Straight junction from x = 40 to 80 between road 1 and road 2, which leads back round.
+/// `roads` are the connecting roads, `connections` the junction's.
+fn junction_text(m: i64, inner: str, other: str, roads: str, connections: str) -> str {
+    let link1 = "<predecessor elementType=\"road\" elementId=\"2\" contactPoint=\"end\"/><successor elementType=\"junction\" elementId=\"100\"/>"
+    let link2 = "<predecessor elementType=\"junction\" elementId=\"100\"/><successor elementType=\"road\" elementId=\"1\" contactPoint=\"start\"/>"
+    let half = 20.0 * std.f64.PI
+    let plan = geometry_text(m, 0.0, 80.0, 0.0, 0.0, half, 0.05)
+    plan.push(geometry_text(m, half, 80.0, 40.0, std.f64.PI, 80.0, 0.0))
+    plan.push(geometry_text(m, half + 80.0, 0.0, 40.0, std.f64.PI, half, 0.05))
+    let lanes = section_text(m, 0.0, inner, other)
+    let out = road_text(m, "1", 40.0, link1, geometry_text(m, 0.0, 0.0, 0.0, 0.0, 40.0, 0.0), lanes)
+    out.push(road_text(m, "2", 2.0 * half + 80.0, link2, plan, lanes))
+    out.push("$roads<junction id=\"100\">$connections</junction>")
+    out
+}
+
+/// Connecting road 40 m long with one lane, -1.
+fn connecting(m: i64, id: str, from: str, to: str, x: f64, y: f64, hdg: f64, lane: str) -> str {
+    let links = "<predecessor elementType=\"road\" elementId=\"$from\" contactPoint=\"${if from == "1" { "end" } else { "start" }}\"/><successor elementType=\"road\" elementId=\"$to\" contactPoint=\"${if to == "1" { "end" } else { "start" }}\"/>"
+    road_text(m, id, 40.0, links, geometry_text(m, 0.0, x, y, hdg, 40.0, 0.0), section_text(m, 0.0, lane, ""))
+}
+
+fn connection(m: i64, incoming: str, via: str, lane: i64) -> str {
+    "<connection id=\"$via\" incomingRoad=\"$incoming\" connectingRoad=\"$via\" contactPoint=\"start\"><laneLink from=\"${lane * m}\" to=\"${-m}\"/></connection>"
+}
+
+/// Lanes -1 and -2 cross on a connecting road each, sharing the border y = -3.5; `apart` moves
+/// the outer one away.
+fn parallel(m: i64, apart: f64) -> str {
+    let roads = connecting(m, "10", "1", "2", 40.0, 0.0, 0.0, driving(m, -1, -1, -1))
+    roads.push(connecting(m, "11", "1", "2", 40.0, -3.5 - apart, 0.0, driving(m, -1, -2, -2)))
+    let lanes = "${driving(m, -1, -1, -1)}${driving(m, -2, -2, -2)}"
+    junction_text(m, lanes, "", roads, "${connection(m, "1", "10", -1)}${connection(m, "1", "11", -2)}")
+}
+
+/// A two-way road whose directions cross on a connecting road each, sharing the border y = 0.
+fn opposite(m: i64) -> str {
+    let roads = connecting(m, "10", "1", "2", 40.0, 0.0, 0.0, driving(m, -1, -1, -1))
+    roads.push(connecting(m, "11", "2", "1", 80.0, 0.0, std.f64.PI, driving(m, -1, 1, 1)))
+    junction_text(m, driving(m, -1, -1, -1), driving(m, 1, 1, 1), roads,
+        "${connection(m, "1", "10", -1)}${connection(m, "2", "11", 1)}")
+}
+
+test "no road edge between connecting roads side by side, both sides" {
+    // Also with the 2 cm gap or overlap that rounding in a file can leave.
+    let apart: [f64; 3] = [0.0, 0.02, -0.02]
+    for d in apart {
+        let m = both(parallel(1, d), parallel(-1, d))?
+        // Two loops that never meet: the longer one is kept.
+        assert m.lanes.len() == 3
+        assert edges_within(m, 0.0, -6.85, 80.0, -0.15) == 0
+        assert hits(m, 60.1, -1.0, 60.1, 1.0) && hits(m, 60.1, -6.0, 60.1, -8.0)
+    }
+    // Half a metre of no surface between them does have edges, one on each side.
+    let split = both(parallel(1, 0.4), parallel(-1, 0.4))?
+    assert edges_between(split, Xy { x: 60.1, y: -3.0 }, Xy { x: 60.1, y: -3.7 }) == 1
+    assert edges_between(split, Xy { x: 60.1, y: -3.7 }, Xy { x: 60.1, y: -4.5 }) == 1
+
+    let two_way = both(opposite(1), opposite(-1))?
+    assert edges_within(two_way, 0.0, -3.35, 80.0, 3.35) == 0
+    assert hits(two_way, 60.1, -3.0, 60.1, -4.0) && hits(two_way, 60.1, 3.0, 60.1, 4.0)
+}
+
+/// A turn lane opens on the inside from s = 100 to 150 and the lane offset steps along, so that
+/// the through lane does not move. The records start `early` metres before their sections.
+fn stepped(m: i64, early: f64) -> str {
+    let lanes = "${offset_text(m, 0.0, 0.0)}${offset_text(m, 100.0 - early, 3.5)}${offset_text(m, 150.0 - early, 0.0)}"
+    lanes.push(section_text(m, 0.0, driving(m, -1, -1, -2), ""))
+    lanes.push(section_text(m, 100.0, "${unlinked(m, -1)}${driving(m, -2, -1, -1)}", ""))
+    lanes.push(section_text(m, 150.0, driving(m, -1, -2, -1), ""))
+    circle(m, 0.0, lanes)
+}
+
+test "a lane offset step where a lane section starts keeps the road whole, both sides" {
+    let shifts: [f64; 3] = [0.0, 0.001, -0.001]
+    for early in shifts {
+        let out = both(stepped(1, early), stepped(-1, early))?
+        assert out.report.lanes == 3 && out.report.cut_lanes == 1
+        assert skipped(out.report, "lane link with a gap") == 0
+        for i in 0..3 {
+            assert std.f32.abs(out.lanes[i].width_metres - 3.5) < 0.001
+        }
+        for lane in out.lanes {
+            for p in lane.points {
+                assert std.f32.abs(radius(p) - 41.75) < 0.02
+            }
+        }
+        assert sharpest(out) < 0.15
+    }
+}
+
+/// Every kind of record steps where section 100 starts: width, lane offset, plan view and speed.
+fn all_step(m: i64) -> str {
+    let links = "<predecessor elementType=\"road\" elementId=\"r\" contactPoint=\"end\"/><successor elementType=\"road\" elementId=\"r\" contactPoint=\"start\"/>"
+    let (sin, cos) = std.f64.sin_cos(2.5)
+    // The second arc starts 0.1 m further out than the first ends.
+    let plan = geometry_text(m, 0.0, 0.0, 0.0, 0.0, 100.0, 0.025)
+    plan.push(geometry_text(m, 100.0, 40.1 * sin, 40.0 - 40.1 * cos, 2.5, RING - 100.0, 0.025))
+    let widths: [(f64, f64); 2] = [(0.0, 3.0), (100.0, 5.0)]
+    let lanes = "${offset_text(m, 0.0, 0.0)}${offset_text(m, 100.0, 0.5)}"
+    lanes.push(section_text(m, 0.0, lane_text(m, -1, "driving", widths[0..2], -1, -1), ""))
+    lanes.push(section_text(m, 100.0, driving(m, -1, -1, -1), ""))
+    let road = road_text(m, "r", RING, links, plan, lanes)
+    road.replace("<lanes>", "<type s=\"0\"><speed max=\"20\"/></type><type s=\"99.9999\"><speed max=\"10\"/></type><lanes>")
+}
+
+test "a section's last station takes no record of the next section, both sides" {
+    let out = both(all_step(1), all_step(-1))?
+    let m = out
+    assert m.lanes.len() == 2
+    assert std.f32.abs(m.lanes[0].width_metres - 3.0) < 0.001 && m.lanes[0].limit_mps == 20.0
+    assert m.lanes[1].limit_mps == 10.0
+    // The surface ends at radius 43 before s = 100. Joining moves lane centres, never edges.
+    assert across(m, 99.99, 42.9, 43.1) == 1
+    let doc = parse("<OpenDRIVE>${all_step(1)}</OpenDRIVE>")?
+    let points: u64 = 0
+    let road = doc.roads[0]
+    let before: Vec<Xy> = []
+    station(road, road.sections[0], records_at(road, road.sections[0], 99.0), 100.0, mut points, mut before)?
+    let after: Vec<Xy> = []
+    station(road, road.sections[1], records_at(road, road.sections[1], 101.0), 100.0, mut points, mut after)?
+    let expected: [(Xy, f64); 4] = [(before[0], 40.0), (before[1], 43.0), (after[0], 39.6), (after[1], 43.1)]
+    for e in expected {
+        assert close(std.f64.hypot(e.0.x, e.0.y - 40.0), e.1, 0.001)
+    }
+}
+
+/// Lanes 3.5 and 4.3 m wide, so 0.4 m apart where they meet, with stations 1 cm from the joins.
+fn kinked(m: i64) -> str {
+    let widths: [(f64, f64); 3] = [(0.0, 3.5), (0.01, 3.5), (99.99, 3.5)]
+    let wide: [(f64, f64); 3] = [(0.0, 4.3), (0.01, 4.3), (RING - 100.01, 4.3)]
+    let lanes = section_text(m, 0.0, lane_text(m, -1, "driving", widths[0..3], -1, -1), "")
+    lanes.push(section_text(m, 100.0, lane_text(m, -1, "driving", wide[0..3], -1, -1), ""))
+    circle(m, 0.0, lanes)
+}
+
+test "joined lane ends meet without a kink, both sides" {
+    let m = both(kinked(1), kinked(-1))?
+    assert m.lanes.len() == 2
+    let last = m.lanes[0].points.len() - 1
+    assert point(m, 0, last) == point(m, 1, 0)
+    assert std.f32.abs(radius(point(m, 0, last)) - 41.95) < 0.001
+    // The circle alone is sampled with turns below 0.08.
+    assert sharpest(m) < 0.1
+    // Beyond the last metres the lanes are where the file puts them.
+    assert std.f32.abs(radius(Point { x: pose_on(m, 0, 50.0).x, y: pose_on(m, 0, 50.0).y }) - 41.75) < 0.03
+}
+
+fn beside(m: i64, kind: str) -> str {
+    let width: [(f64, f64); 1] = [(0.0, 2.0)]
+    circle(m, 0.0, section_text(m, 0.0, "${driving(m, -1, -1, -1)}${lane_text(m, -2, kind, width[0..1], -2, -2)}", ""))
+}
+
+test "which lane types count as surface, both sides" {
+    let surface: [str; 4] = ["shoulder", "stop", "parking", "bidirectional"]
+    for kind in surface {
+        let m = both(beside(1, kind), beside(-1, kind))?
+        assert m.lanes.len() == 1
+        assert across(m, 40.0, 39.9, 45.4) == 1 && across(m, 40.0, 40.1, 45.4) == 0
+        assert across(m, 40.0, 45.4, 45.6) == 1
+    }
+    let not_surface: [str; 4] = ["sidewalk", "border", "median", "Shoulder"]
+    for kind in not_surface {
+        let m = both(beside(1, kind), beside(-1, kind))?
+        assert across(m, 40.0, 43.4, 43.6) == 1 && across(m, 40.0, 43.6, 46.0) == 0
+    }
+}
+
+/// A ring whose ends lie `gap` metres apart, and a road from x = 200 to 220 linked to nothing.
+fn dead_end(m: i64, gap: f64) -> str {
+    let one = section_text(m, 0.0, driving(m, -1, -1, -1), "")
+    let alone = section_text(m, 0.0, driving(m, -1, -1, -1), driving(m, 1, 1, 1))
+    let spur = road_text(m, "s", 20.0, "", geometry_text(m, 0.0, 200.0, 0.0, 0.0, 20.0, 0.0), alone)
+    "${circle(m, gap, one)}$spur"
+}
+
+test "a road end linked to nothing is closed off, a linked one is open, both sides" {
+    let gaps: [f64; 3] = [0.0, 0.05, 0.45]
+    for gap in gaps {
+        let m = both(dead_end(1, gap), dead_end(-1, gap))?
+        assert m.lanes.len() == 1
+        let offsets: [f64; 4] = [-3.4, -0.1, 0.1, 3.4]
+        for y in offsets {
+            assert edges_between(m, Xy { x: 199.0, y }, Xy { x: 201.0, y }) == 1
+            assert edges_between(m, Xy { x: 219.0, y }, Xy { x: 221.0, y }) == 1
+            assert edges_between(m, Xy { x: 201.0, y }, Xy { x: 219.0, y }) == 0
+        }
+        assert along(m, -1.0 - gap, 1.0, 40.2) == 0 && along(m, -1.0 - gap, 1.0, 43.3) == 0
+    }
+}
+
+test "short lanes are joined over, links with a gap are dropped, deep nesting is refused" {
+    let short: [(f64, f64); 3] = [(0.0, 3.5), (100.0, 3.5), (100.5, 3.5)]
+    let out = import(ring(short[0..3]))?
+    assert out.report.lanes == 2 && skipped(out.report, "lane shorter than MIN_LANE, joined over") == 1
+    // A lane 3 m wider sits 1.5 m off its neighbours: nothing joins it, so no loop is left.
+    let gap: [(f64, f64); 2] = [(0.0, 3.5), (100.0, 6.5)]
+    assert error_kind(ring(gap[0..2])) == .Some(.Empty)
+    let deep = ""
+    for _ in 0..100 {
+        deep.push("<a>")
+    }
+    assert error_kind(deep) == .Some(.Limit)
+    assert error_kind("") == .Some(.Syntax)
+    assert error_kind("<OpenDRIVE/><OpenDRIVE/>") == .Some(.Syntax)
+}
+
+test "a document without roads has no lane map" {
+    let none = Document { roads: [], junctions: [], connections: [], controllers: [], sequences: [], skipped: Map.new() }
+    match try none.lane_map(MapOptions { connected_only: true }) {
+        .Ok(_) => std.test.fail_msg("made a map of nothing"),
+        .Err(e) => assert e.kind == .Empty,
+    }
+}
+
+/// Straight roads whose lane jumps sideways by `step` in the middle, back through a wide loop.
+fn stepping(step: f64) -> str {
+    let half = 20.0 * std.f64.PI
+    let plan = geometry_text(1, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0)
+    plan.push(geometry_text(1, 100.0, 100.0, 0.0, 0.0, half, 0.05))
+    plan.push(geometry_text(1, 100.0 + half, 100.0, 40.0, std.f64.PI, 100.0, 0.0))
+    plan.push(geometry_text(1, 200.0 + half, 0.0, 40.0, std.f64.PI, half, 0.05))
+    let links = "<predecessor elementType=\"road\" elementId=\"r\" contactPoint=\"end\"/><successor elementType=\"road\" elementId=\"r\" contactPoint=\"start\"/>"
+    let lanes = "${offset_text(1, 0.0, 0.0)}${offset_text(1, 45.0, step)}${offset_text(1, 60.0, 0.0)}${section_text(1, 0.0, driving(1, -1, -1, -1), "")}"
+    "<OpenDRIVE>${road_text(1, "r", 200.0 + 2.0 * half, links, plan.replace("<arc curvature=\"0.0\"/>", "<line/>"), lanes)}</OpenDRIVE>"
+}
+
+test "straight roads get few points, and a step on one is eased" {
+    let smooth = import(stepping(0.0))?
+    assert sharpest(smooth) < 0.11
+    let stepped = import(stepping(1.0))?
+    // Along the first 100 m: every 10 m at most, and at the two records.
+    let few: u64 = 0
+    for p in smooth.lanes[0].points {
+        few += if p.y < 0.0 && p.x < 99.9 && p.x > 0.1 { 1 } else { 0 }
+    }
+    assert few < 15
+    // The steps at 45 and 60 m are each spread over 10 m on either side, as far as there are points to
+    // carry it: at most 10 m apart.
+    let expected: [(f64, f64); 8] = [
+        (34.0, -1.75), (40.0, -1.5), (45.0, -1.25), (48.0, -1.1), (52.5, -1.0), (60.0, -1.25), (65.0, -1.5), (71.0, -1.75),
+    ]
+    for e in expected {
+        assert off_lane(stepped, 0, e.0, e.1) < 0.05
+    }
+    assert sharpest(stepped) < 0.11
+    // The edges keep the steps.
+    assert edges_between(stepped, Xy { x: 44.5, y: 0.5 }, Xy { x: 45.5, y: 0.5 }) == 1
+    assert edges_between(stepped, Xy { x: 44.5, y: -3.0 }, Xy { x: 45.5, y: -3.0 }) == 1
+}
+
+test "the same file gives the same map" {
+    provide { std.sys.Host } {
+        let text = load("lights.xodr")?
+        assert import(text)? == import(text)?
+    }
+}
+
+const ONE_LANE: str = "<lane id=\"-1\" type=\"driving\"><width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane>"
+
+fn straight_road(id: str, x: str, link: str, left: str) -> str {
+    "<road id=\"$id\" length=\"50\"><link>$link</link><planView><geometry s=\"0\" x=\"$x\" y=\"0\" hdg=\"0\" length=\"50\"><line/></geometry></planView><lanes><laneSection s=\"0\">$left<right>$ONE_LANE</right></laneSection></lanes></road>"
+}
+
+fn direct_connection(to: str, links: str) -> str {
+    "<connection id=\"$to\" incomingRoad=\"a\" linkedRoad=\"$to\" contactPoint=\"start\">$links</connection>"
+}
+
+test "a direct junction links the roads that touch, in both directions" {
+    // Road "a" ends where "b" and the ramp "c" start; "a" and "b" have a lane each way.
+    let both = "<left>${ONE_LANE.replace("-1", "1")}</left>"
+    let ahead = "<laneLink from=\"-1\" to=\"-1\"/>"
+    let text = "<OpenDRIVE>${straight_road("a", "0", "<successor elementType=\"junction\" elementId=\"j\"/>", both)}${straight_road("b", "50", "<predecessor elementType=\"road\" elementId=\"a\" contactPoint=\"end\"/>", both)}${straight_road("c", "50", "<predecessor elementType=\"road\" elementId=\"a\" contactPoint=\"end\"/>", "")}<junction id=\"j\" type=\"direct\">${direct_connection("b", "<laneLink from=\"1\" to=\"1\"/>$ahead")}${direct_connection("c", ahead)}</junction></OpenDRIVE>"
+    let doc = parse(text)?
+    assert doc.connections.len() == 2 && doc.connections[0].direct && doc.connections[0].connecting == "b"
+    let map = doc.lane_map(.{})?
+    let links: Set<(str, i64, str, i64)> = Set.new()
+    for lane in map.lanes {
+        for next in lane.successors {
+            let _ = links.insert((doc.roads[lane.road].id.clone(), lane.id, doc.roads[map.lanes[next].road].id.clone(), map.lanes[next].id))
+        }
+    }
+    assert links.len() == 3
+    assert links.contains(("a", -1, "b", -1)) && links.contains(("a", -1, "c", -1)) && links.contains(("b", 1, "a", 1))
+}
+
+test "a road with two ends has a map, unless only loops are asked for" {
+    let doc = parse(one_road("", ""))?
+    let map = doc.lane_map(.{})?
+    assert map.lanes.len() == 1 && map.lanes[0].successors.is_empty() && map.report.cut_lanes == 0
+    assert (map.lanes[0].road, map.lanes[0].section, map.lanes[0].id) == (0, 0, -1)
+    match try doc.lane_map(.{ connected_only: true }) {
+        .Ok(_) => std.test.fail_msg("found a loop on a straight road"),
+        .Err(e) => assert e.kind == .Empty,
+    }
+}
+
+/// A lane section whose lanes have borders instead of widths, or both.
+fn bordered(offset: str, lanes: str) -> str {
+    "<OpenDRIVE>${road_text(1, "r", 100.0, "", geometry_text(1, 0.0, 0.0, 0.0, 0.0, 100.0, 0.01), "$offset<laneSection s=\"0\">$lanes</laneSection>")}</OpenDRIVE>"
+}
+
+test "lanes given by their border are those given by their width" {
+    let link = "id=\"-1\" type=\"driving\""
+    let widths = "<left><lane id=\"2\" type=\"driving\"><width sOffset=\"0\" a=\"3\" b=\"0\" c=\"0\" d=\"0\"/></lane><lane id=\"1\" type=\"driving\"><width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane></left><right><lane $link><width sOffset=\"0\" a=\"3\" b=\"0\" c=\"0\" d=\"0\"/><width sOffset=\"40\" a=\"3\" b=\"0.02\" c=\"0\" d=\"0\"/></lane><lane id=\"-2\" type=\"driving\"><width sOffset=\"0\" a=\"4\" b=\"0\" c=\"0\" d=\"0\"/></lane></right>"
+    // Lane 1 keeps its width. The outer right border bends where the inner one does.
+    let borders = "<left><lane id=\"2\" type=\"driving\"><border sOffset=\"0\" a=\"6.5\" b=\"0\" c=\"0\" d=\"0\"/></lane><lane id=\"1\" type=\"driving\"><width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane></left><right><lane $link><border sOffset=\"0\" a=\"-3\" b=\"0\" c=\"0\" d=\"0\"/><border sOffset=\"40\" a=\"-3\" b=\"-0.02\" c=\"0\" d=\"0\"/></lane><lane id=\"-2\" type=\"driving\"><border sOffset=\"0\" a=\"-7\" b=\"0\" c=\"0\" d=\"0\"/><border sOffset=\"40\" a=\"-7\" b=\"-0.02\" c=\"0\" d=\"0\"/></lane></right>"
+    let a = parse(bordered("", widths))?
+    let b = parse(bordered("", borders))?
+    let shifted = parse(bordered("${offset_text(1, 0.0, 0.5)}${offset_text(1, 60.0, 0.2)}", borders))?
+    for k in 0..=50 {
+        let s = 2.0 * k.to_f64()
+        let (p, q, r) = (a.roads[0].borders_at(s), b.roads[0].borders_at(s), shifted.roads[0].borders_at(s))
+        let offset: f64 = if s < 60.0 { 0.5 } else { 0.2 }
+        for i in 0..5 {
+            assert close(p[i], q[i], 1.0e-12)
+            // An offset moves the centre lane and what is given by its width, not a border.
+            let moves: f64 = if i == 1 || i == 2 { offset } else { 0.0 }
+            assert close(r[i], q[i] + moves, 1.0e-12)
+        }
+    }
+    let (m, n) = (a.lane_map(.{})?, b.lane_map(.{})?)
+    assert m.lanes.len() == 4 && n.lanes.len() == 4
+    for i in 0..4 {
+        assert m.lanes[i].points.len() == n.lanes[i].points.len()
+        for k in 0..m.lanes[i].points.len() {
+            assert near(m.lanes[i].points[k], n.lanes[i].points[k].x, n.lanes[i].points[k].y, 0.0001)
+        }
+    }
+    // With both, the width counts.
+    let mixed = parse(bordered("", widths.replace("</lane>", "<border sOffset=\"0\" a=\"99\" b=\"0\" c=\"0\" d=\"0\"/></lane>")))?
+    assert mixed.skipped.lookup("border") == .Some(4) && mixed.roads[0].borders_at(10.0) == a.roads[0].borders_at(10.0)
+    assert error_kind(bordered("", borders.replace("<border sOffset=\"0\" a=\"6.5\"", "<border sOffset=\"9\" a=\"6.5\""))) == .Some(.Missing)
+}
+
+fn beside_lane(width: str, from: i64, to: i64) -> str {
+    "<lane id=\"-2\" type=\"driving\"><link><predecessor id=\"$from\"/><successor id=\"$to\"/></link>$width</lane>"
+}
+
+test "a lane that opens from no width, or closes to none, is joined to its neighbour" {
+    // Lane -2 opens over 40 m, stays, and closes again. The file links its ends to lane -1.
+    let opens = beside_lane("<width sOffset=\"0\" a=\"0\" b=\"0.0875\" c=\"0\" d=\"0\"/>", -1, -2)
+    let stays = beside_lane("<width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/>", -2, -2)
+    let closes = beside_lane("<width sOffset=\"0\" a=\"3.5\" b=\"-0.0875\" c=\"0\" d=\"0\"/>", -2, -1)
+    let lanes = section_text(1, 0.0, driving(1, -1, -1, -1), "")
+    lanes.push(section_text(1, 60.0, "${driving(1, -1, -1, -1)}$opens", ""))
+    lanes.push(section_text(1, 100.0, "${driving(1, -1, -1, -1)}$stays", ""))
+    lanes.push(section_text(1, 140.0, "${driving(1, -1, -1, -1)}$closes", ""))
+    lanes.push(section_text(1, 180.0, driving(1, -1, -1, -1), ""))
+    let map = import("<OpenDRIVE>${circle(1, 0.0, lanes)}</OpenDRIVE>")?
+    assert map.report.lanes == 8 && map.report.cut_lanes == 0 && skipped(map.report, "lane link with a gap") == 0
+    assert successors(map, 0) == 2
+    // The through lane does not move, and the turn is one that can be driven.
+    for i in [0u64, 1, 3, 5, 7] {
+        for p in map.lanes[i].points {
+            assert std.f32.abs(radius(p) - 41.75) < 0.02
+        }
+    }
+    assert std.f32.abs(radius(point(map, 2, 0)) - 41.75) < 0.02 && std.f32.abs(radius(point(map, 4, 0)) - 45.25) < 0.02
+    assert sharpest(map) < 0.3
+}
+
+test "a step near the end of a section or road is eased over the longer side" {
+    for at in [0.01f64, 1.0, 20.0, 49.0, 49.9, 50.01, 51.0, 75.0, 99.0, 99.99] {
+        let lanes = "${offset_text(1, 0.0, 0.0)}${offset_text(1, at, 1.0)}${section_text(1, 0.0, driving(1, -1, -1, -1), "")}${section_text(1, 50.0, driving(1, -1, -1, -1), "")}"
+        let map = parse("<OpenDRIVE>${road_text(1, "r", 100.0, "", geometry_text(1, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0), lanes)}</OpenDRIVE>")?.lane_map(.{})?
+        assert map.lanes.len() == 2 && successors(map, 0) == 1
+        for lane in map.lanes {
+            for k in 1..lane.points.len() {
+                let (a, b) = (lane.points[k - 1], lane.points[k])
+                // 1 m over at least 10 m.
+                assert b.x > a.x && std.f32.abs(b.y - a.y) <= 0.11 * (b.x - a.x) + 0.0001
+            }
+        }
+    }
+}

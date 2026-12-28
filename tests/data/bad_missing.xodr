@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lane without a width. -->
+<OpenDRIVE>
+  <header revMajor="1" revMinor="6"/>
+  <road id="1" junction="-1" length="251.327412287" rule="RHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="1" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="0" y="0" hdg="0" length="251.327412287"><arc curvature="0.025"/></geometry>
+    </planView>
+    <lanes>
+      <laneSection s="0">
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving">
+            <link><predecessor id="-1"/><successor id="-1"/></link>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>

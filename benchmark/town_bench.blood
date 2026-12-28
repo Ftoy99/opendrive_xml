@@ -1,0 +1,79 @@
+/// Every main job on the made-up town. `blood bench benchmark` runs them all.
+///
+/// What stands before `while b.step()` is preparation and is not timed. No job here may
+/// fail; the test in `town_tests.blood` checks that.
+namespace bench
+
+priv fn read(text: str) -> opendrive_xml.Document {
+    opendrive_xml.parse(text) catch {
+        opendrive_xml.Error => opendrive_xml.Document { roads: [], junctions: [], connections: [], controllers: [], sequences: [], skipped: Map.new() }
+    }
+}
+
+fn bench_parse(mut b: std.perf.Bencher) -> u64 {
+    let text = town()
+    let n: u64 = 0
+    while b.step() {
+        n += read(text).roads.len()
+    }
+    n
+}
+
+fn bench_lane_map(mut b: std.perf.Bencher) -> u64 {
+    let doc = read(town())
+    let n: u64 = 0
+    while b.step() {
+        n += match try doc.lane_map(.{}) {
+            .Ok(map) => map.lanes.len(),
+            .Err(_) => 0,
+        }
+    }
+    n
+}
+
+fn bench_road_index(mut b: std.perf.Bencher) -> u64 {
+    let doc = read(town())
+    let n: u64 = 0
+    while b.step() {
+        n += if (try doc.road_index()).is_ok() { 1 } else { 0 }
+    }
+    n
+}
+
+/// The roads within 20 m of one point on each road: 5,088 points.
+fn bench_near(mut b: std.perf.Bencher) -> u64 {
+    let doc = read(town())
+    let .Ok(index) = try doc.road_index() else { return 0 }
+    let n: u64 = 0
+    while b.step() {
+        for road in doc.roads {
+            let p = road.pose_at(0.5 * road.length, 3.0)
+            n += index.near(doc, p.x, p.y, 20.0).len()
+        }
+    }
+    n
+}
+
+/// 100 routes between lanes all over the town.
+fn bench_routes(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(map) = try read(town()).lane_map(.{}) else { return 0 }
+    let n: u64 = 0
+    while b.step() {
+        for k in 0u64..100 {
+            n += if map.route(k * 7919 % map.lanes.len(), k * 1049 % map.lanes.len(), .{}).is_some() { 1 } else { 0 }
+        }
+    }
+    n
+}
+
+fn bench_write(mut b: std.perf.Bencher) -> u64 {
+    let doc = read(town())
+    let n: u64 = 0
+    while b.step() {
+        n += match try doc.write() {
+            .Ok(text) => text.len(),
+            .Err(_) => 0,
+        }
+    }
+    n
+}

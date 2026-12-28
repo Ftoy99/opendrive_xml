@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A circle in three lane sections with changing widths, a lane offset and leftovers. -->
+<OpenDRIVE>
+  <header revMajor="1" revMinor="6"/>
+  <road id="1" junction="-1" length="251.327412287" rule="LHT">
+    <link>
+      <predecessor elementType="road" elementId="1" contactPoint="end"/>
+      <successor elementType="road" elementId="1" contactPoint="start"/>
+    </link>
+    <planView>
+      <geometry s="0" x="0" y="0" hdg="0" length="251.327412287"><arc curvature="-0.025"/></geometry>
+    </planView>
+    <type s="0" type="town"><speed max="50" unit="km/h"/></type>
+    <type s="200" type="town"><speed max="no limit"/></type>
+    <elevationProfile><elevation s="0" a="0" b="0" c="0" d="0"/></elevationProfile>
+    <objects><object id="1" type="crosswalk" s="10" t="0"/><object id="2" type="pole" s="20" t="6"/></objects>
+    <signals><signal id="3" s="30" t="-6"/><signal id="4" s="40" t="-6"/></signals>
+    <lanes>
+      <laneOffset s="0" a="0" b="0" c="0" d="0"/>
+      <laneOffset s="80" a="0" b="0" c="-0.00046875" d="0.000003906"/>
+      <laneOffset s="160" a="-1" b="0" c="0.00046875" d="-0.000003906"/>
+      <laneSection s="0">
+        <left>
+          <lane id="3" type="sidewalk">
+            <width sOffset="0" a="1.5" b="0" c="0" d="0"/>
+          </lane>
+          <lane id="2" type="shoulder">
+            <width sOffset="0" a="2" b="0" c="0" d="0"/>
+          </lane>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0" d="0"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving">
+            <width sOffset="0" a="3" b="0" c="0" d="0"/>
+          </lane>
+        </right>
+      </laneSection>
+      <laneSection s="80">
+        <left>
+          <lane id="2" type="driving">
+            <width sOffset="0" a="3" b="0" c="0" d="0"/>
+          </lane>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="3.5" b="0" c="0.00046875" d="-0.000003906"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving">
+            <width sOffset="0" a="3" b="0" c="0" d="0"/>
+          </lane>
+        </right>
+      </laneSection>
+      <laneSection s="160">
+        <left>
+          <lane id="1" type="driving">
+            <link><predecessor id="1"/><successor id="1"/></link>
+            <width sOffset="0" a="4.5" b="0" c="-0.00046875" d="0.000003906"/>
+            <speed sOffset="0" max="30" unit="mph"/>
+          </lane>
+        </left>
+        <center><lane id="0" type="none"/></center>
+        <right>
+          <lane id="-1" type="driving">
+            <width sOffset="0" a="3" b="0" c="0" d="0"/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>

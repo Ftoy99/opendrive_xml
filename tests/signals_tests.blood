@@ -1,0 +1,345 @@
+/// Signals, controllers, crosswalks and bike lanes, from the file to the lane map.
+namespace opendrive_xml
+
+/// Length of each of the two roads of `cross_file`.
+const ARM: f64 = 246.0 + 22.5 * std.f64.PI
+
+/// Geometry records one after another, from (length, curvature).
+fn plan_text(m: i64, x: f64, y: f64, hdg: f64, parts: [(f64, f64)]) -> str {
+    let out = ""
+    let s: f64 = 0.0
+    let g = Geometry { s: 0.0, x, y, hdg, length: 1.0, shape: .Line }
+    for p in parts {
+        out.push(geometry_text(m, s, g.x, g.y, g.hdg, p.0, p.1))
+        let end = record_pose(Geometry { s: 0.0, x: g.x, y: g.y, hdg: g.hdg, length: p.0, shape: .Arc { curvature: p.1 } }, p.0)
+        g = Geometry { s: 0.0, x: end.x, y: end.y, hdg: end.heading, length: 1.0, shape: .Line }
+        s += p.0
+    }
+    out
+}
+
+/// What a test adds to `cross_file`: inside road `a`, `b` or a connecting road, at the end of the
+/// file, and inside the junction.
+/// `cut`: road `a` ends with a lane section of half a metre.
+struct Extra { roads: Vec<(str, str)> = [], root: str = "", junction: str = "", cut: bool = false }
+
+/// Crossroads at the origin, the arms 12 m away. Road `a` leads from the eastern arm round the
+/// north-east block to the northern one, `b` is its half turn: from the west to the south. The
+/// connecting roads are named by where they come from and go to, such as `ns`.
+fn cross_file(m: i64, extra: Extra) -> str {
+    let quarter: f64 = 7.5 * std.f64.PI
+    let bend: f64 = 1.0 / 15.0
+    let round: [(f64, f64); 7] = [(63.0, 0.0), (quarter, bend), (60.0, 0.0), (quarter, bend), (60.0, 0.0), (quarter, bend), (63.0, 0.0)]
+    let links = "<predecessor elementType=\"junction\" elementId=\"100\"/><successor elementType=\"junction\" elementId=\"100\"/>"
+    let lanes = section_text(m, 0.0, unlinked(m, -1), unlinked(m, 1))
+    let there = driving(m, -1, -1, -1)
+    let back = driving(m, 1, 1, 1)
+    let of_a = if extra.cut { "${section_text(m, 0.0, there, back)}${section_text(m, ARM - 0.5, there, back)}" } else { lanes.clone() }
+    let roads: Vec<(str, str)> = [
+        ("a", road_text(m, "a", ARM, links, plan_text(m, 12.0, 0.0, 0.0, round[0..7]), of_a)),
+        ("b", road_text(m, "b", ARM, links, plan_text(m, -12.0, 0.0, std.f64.PI, round[0..7]), lanes)),
+    ]
+    // Arms in the order north, west, south, east: road, whether its end, and the way in.
+    let half: f64 = 0.5 * std.f64.PI
+    let arms: [(str, str, bool, f64, f64, f64); 4] = [
+        ("n", "a", true, 0.0, 12.0, -half), ("w", "b", false, -12.0, 0.0, 0.0),
+        ("s", "b", true, 0.0, -12.0, half), ("e", "a", false, 12.0, 0.0, std.f64.PI),
+    ]
+    let connections = ""
+    for i in 0..4u64 {
+        // The next arm round is on the right.
+        let ways: [(u64, f64, f64); 3] = [(1, 6.0 * std.f64.PI, -1.0 / 12.0), (2, 24.0, 0.0), (3, 6.0 * std.f64.PI, 1.0 / 12.0)]
+        for way in ways {
+            let from = arms[i]
+            let to = arms[(i + way.0) % 4]
+            let name = "${from.0}${to.0}"
+            let ends = "<predecessor elementType=\"road\" elementId=\"${from.1}\" contactPoint=\"${contact(from.2)}\"/><successor elementType=\"road\" elementId=\"${to.1}\" contactPoint=\"${contact(to.2)}\"/>"
+            // Into the junction on lane -1 at a road's end, on 1 at its start; out the other way.
+            let into: i64 = if from.2 { -1 } else { 1 }
+            let part: [(f64, f64); 1] = [(way.1, way.2)]
+            let plan = plan_text(m, from.3, from.4, from.5, part[0..1])
+            roads.push((name.clone(), road_text(m, name, way.1, ends, plan, section_text(m, 0.0, driving(m, -1, into, if to.2 { 1 } else { -1 }), ""))))
+            connections.push(connection(m, from.1, name, into))
+        }
+    }
+    let out = "<OpenDRIVE>"
+    for road in roads {
+        let added = ""
+        for e in extra.roads {
+            if e.0 == road.0 {
+                added.push(e.1)
+            }
+        }
+        out.push(road.1.replace("</road>", "$added</road>"))
+    }
+    // Both roads start and end here, so the connecting roads say which end is meant.
+    out.push("<junction id=\"100\">$connections${extra.junction}</junction>${extra.root}</OpenDRIVE>")
+    out
+}
+
+fn contact(at_end: bool) -> str {
+    if at_end { "end" } else { "start" }
+}
+
+/// A `<signals>` with one signal. `lanes` are ids for right-hand traffic, 0 for no validity.
+fn signal_text(m: i64, id: str, kind: str, s: f64, orientation: str, lane: i64) -> str {
+    let valid = if lane == 0 { "" } else { "<validity fromLane=\"${lane * m}\" toLane=\"${lane * m}\"/>" }
+    "<signals><signal id=\"$id\" type=\"$kind\" dynamic=\"yes\" s=\"$s\" t=\"-4\" orientation=\"$orientation\">$valid</signal></signals>"
+}
+
+fn limit_text(m: i64, kind: str, s: f64, orientation: str, max: u32) -> str {
+    signal_text(m, "8", kind, s, orientation, 0).replace("dynamic=\"yes\"", "value=\"$max\"")
+}
+
+/// The approach from an arm: north, west, south or east.
+fn arrival(m: LaneMap, arm: str) -> u32 needs { std.test.Asserts } {
+    let y: f32 = if m.left_hand { -1.0 } else { 1.0 }
+    let (x, z): (f32, f32) = match arm { "n" => (-1.75, 12.0), "w" => (-12.0, -1.75), "s" => (1.75, -12.0), _ => (12.0, 1.75) }
+    for i in 0..m.lanes.len().to_u32() {
+        let end = pose_on(m, i.to_u64(), lane_length(m, i.to_u64()))
+        // A last lane section of 0.5 m is left out.
+        if std.f32.hypot(end.x - x, end.y - z * y) < 0.55 {
+            return i
+        }
+    }
+    std.test.fail_msg("no lane arrives from $arm")
+    0
+}
+
+/// The arms whose lights have a group, in the order of the groups.
+fn turns(m: LaneMap) -> str needs { std.test.Asserts } {
+    let out = ""
+    for group in 0u32..4 {
+        for arm in ["n", "w", "s", "e"] {
+            let lane = arrival(m, arm)
+            for mark in m.marks {
+                let on = mark.at[0].lane
+                if mark.group == .Some(group) && (on == lane || m.lanes[lane.to_u64()].successors.contains(on)) && !out.contains(arm) {
+                    out.push(arm)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lights for all four arms. The southern one stands on a connecting road, with references to it
+/// on the two others.
+fn four_lights(m: i64) -> Extra {
+    let reference = "<signals><signalReference id=\"4\" s=\"0\" t=\"0\" orientation=\"+\"/></signals>"
+    Extra {
+        roads: [
+            ("a", signal_text(m, "1", "1000001", ARM - 5.0, "+", 0)), ("a", signal_text(m, "2", "1000001", 5.0, "-", 0)),
+            ("b", signal_text(m, "3", "1000001", 0.0, "none", 1)), ("sw", signal_text(m, "4", "1000011", 0.0, "+", -1)),
+            ("sn", reference.clone()), ("se", reference),
+        ],
+    }
+}
+
+fn controllers(sequences: [(str, i64)]) -> str {
+    let out = ""
+    for c in sequences {
+        out.push("<controller id=\"c${c.0}\" sequence=\"${c.1}\"><control signalId=\"${c.0}\"/></controller>")
+    }
+    out
+}
+
+test "traffic lights take turns as their controllers say, both sides" {
+    for m in [1i64, -1] {
+        let extra = four_lights(m)
+        // North last, south first by the junction's word, which overrules the controller's own.
+        let all: [(str, i64); 4] = [("1", 9), ("2", 2), ("3", 1), ("4", 5)]
+        extra.root = controllers(all[0..4])
+        extra.junction = "<controller id=\"c4\" sequence=\"0\" type=\"0\"/>"
+        extra.roads.push(("a", signal_text(m, "5", "206", ARM - 4.0, "+", 0)))
+        let out = import(cross_file(m, extra))?
+        assert out.report.lanes == 16 && out.marks.len() == 6 && skipped(out.report, "controller") == 0
+        assert out.lanes[arrival(out, "n").to_u64()].sign == .Stop
+        assert turns(out) == "swen"
+
+        // Without controllers, or with one for lights that are not there: one phase per axis.
+        let extra = four_lights(m)
+        let other: [(str, i64); 1] = [("77", 1)]
+        extra.root = controllers(other[0..1])
+        let out = import(cross_file(m, extra))?
+        assert skipped(out.report, "controller") == 1 && out.marks.len() == 6
+        for mark in out.marks {
+            assert mark.kind == .Signals && mark.group == .None
+        }
+    }
+}
+
+test "a light on a very short last lane section is for the lane before it, both sides" {
+    for m in [1i64, -1] {
+        let extra = Extra { cut: true, roads: [("a", signal_text(m, "1", "1000001", ARM - 0.2, "+", 0))] }
+        let out = import(cross_file(m, extra))?
+        let light = Mark { kind: .Signals, at: [LanePosition { lane: arrival(out, "n"), metres: 0.0 }] }
+        assert out.lanes.len() == 16 && out.marks == [light]
+    }
+}
+
+test "signs stand at the junction they face, limits hold from the sign on, both sides" {
+    for m in [1i64, -1] {
+        let extra = Extra {
+            roads: [
+                ("a", signal_text(m, "1", "206", ARM - 20.0, "+", 0)), ("a", signal_text(m, "2", "R1-2", 5.0, "-", 1)),
+                // Less strict than the stop sign, and nearer.
+                ("a", signal_text(m, "12", "R1-2", ARM - 10.0, "+", 0)),
+                ("b", signal_text(m, "3", "306", ARM, "+", 0)),
+                // Too far from any junction; for no lane; no such sign; not a light but a display.
+                ("b", signal_text(m, "4", "205", 100.0, "-", 0)), ("b", signal_text(m, "5", "206", 5.0, "-", 7)),
+                ("b", signal_text(m, "6", "999", 5.0, "-", 0)),
+                ("b", signal_text(m, "7", "1000001", 5.0, "-", 0).replace("\"yes\"", "\"no\"")),
+                // The second one is past the middle of the road's only lane section.
+                ("a", limit_text(m, "274", 100.0, "+", 30)), ("a", limit_text(m, "274", 250.0, "+", 50)),
+                ("b", limit_text(m, "R2-1", 300.0, "-", 30)),
+                // No place, no number.
+                ("b", "<signals><signal id=\"9\" type=\"206\"/><signal id=\"10\" type=\"206\" s=\"nan\"/><signalReference id=\"none\" s=\"3\"/></signals>"),
+            ],
+        }
+        let out = import(cross_file(m, extra))?
+        let map = out
+        let sign_at = [Sign.Stop, .None, .Priority, .Yield]
+        let speed_at = [30.0f32 / 3.6, 30.0 * 0.44704, 13.9, 13.9]
+        let arms = ["n", "w", "s", "e"]
+        for i in 0..4 {
+            let lane = map.lanes[arrival(map, arms[i]).to_u64()]
+            assert lane.sign == sign_at[i] && std.f32.abs(lane.limit_mps - speed_at[i]) < 0.001
+        }
+        assert out.report.default_limit_lanes == 14 && out.marks.is_empty()
+        let r = out.report
+        assert skipped(r, "signal:205") == 1 && skipped(r, "signal:206") == 3 && skipped(r, "signal:999") == 1
+        assert skipped(r, "signal:1000001") == 1 && skipped(r, "signal:274") == 1 && skipped(r, "signalReference") == 1
+        assert skipped(r, "signal:R1-2") == 0 && skipped(r, "signal:306") == 0
+    }
+}
+
+test "signals off their road or facing nowhere are counted and not used, both sides" {
+    for m in [1i64, -1] {
+        let extra = Extra {
+            roads: [
+                ("a", signal_text(m, "1", "1000001", 9999.0, "+", 0)), ("a", signal_text(m, "2", "1000001", -9.0, "-", 0)),
+                ("b", signal_text(m, "3", "1000001", 0.0, "sideways", 0)), ("b", signal_text(m, "4", "206", ARM + 1.0, "+", 0)),
+                ("a", "<signals><signalReference id=\"5\" s=\"9999\"/><signalReference id=\"5\" s=\"0\" orientation=\"\"/></signals>"),
+                ("a", crosswalk_text(9999.0)), ("a", limit_text(m, "274", 10.0, "forward", 30)),
+                // Past the end by rounding only, and no orientation at all: both used.
+                ("a", signal_text(m, "5", "1000001", ARM + 0.01, "+", 0)),
+                ("b", signal_text(m, "6", "205", 2.0, "+", 0).replace(" orientation=\"+\"", "")),
+            ],
+        }
+        let out = import(cross_file(m, extra))?
+        let r = out.report
+        assert skipped(r, "signal:1000001") == 3 && skipped(r, "signal:206") == 1 && skipped(r, "signalReference") == 2
+        assert skipped(r, "object:crosswalk") == 1 && skipped(r, "signal:274") == 1 && skipped(r, "signal:205") == 0
+        assert out.lanes[arrival(out, "s").to_u64()].sign == .None && out.lanes[arrival(out, "w").to_u64()].sign == .Yield
+        assert out.marks == [Mark { kind: .Signals, at: [LanePosition { lane: arrival(out, "n"), metres: 0.0 }] }]
+    }
+}
+
+test "crosswalks and lights between junctions, both sides" {
+    for m in [1i64, -1] {
+        let extra = Extra {
+            roads: [
+                // One crossing with lights, meant three times, and one without on the other road.
+                ("a", signal_text(m, "1", "1000001", 113.0, "+", 0)), ("a", signal_text(m, "2", "1000001", 119.0, "-", 0)),
+                ("a", crosswalk_text(116.0)), ("b", crosswalk_text(116.0)),
+                // Inside the junction: the crossings at its legs stand for it.
+                ("ns", crosswalk_text(3.0)),
+            ],
+        }
+        let out = import(cross_file(m, extra))?
+        assert out.marks.len() == 5
+        let lights: u64 = 0
+        for mark in out.marks {
+            assert mark.kind != .Signals && mark.at.len() == 1
+            lights += if mark.kind == .SignalCrossing { 1 } else { 0 }
+        }
+        assert lights == 2
+        // Road `b` at s = 116: 30 m up its western straight. In file order it comes after road `a`'s.
+        let there = out.marks[3].at[0]
+        let p = pose_on(out, there.lane.to_u64(), there.metres)
+        assert out.marks[3].kind == .Crossing && std.f32.hypot(p.x + 90.0, p.y + m.to_f32() * 44.4) < 2.0
+    }
+}
+
+fn crosswalk_text(s: f64) -> str {
+    "<objects><object id=\"1\" type=\"crosswalk\" s=\"$s\" t=\"0\"/></objects>"
+}
+
+/// The circle of `ring` with a bike lane beside the road, linked round if `closed`, and `between`.
+fn bike_ring(m: i64, closed: bool, between: str) -> str {
+    let width: [(f64, f64); 1] = [(0.0, 2.5)]
+    let id: i64 = if between.is_empty() { -2 } else { -3 }
+    let bike = lane_text(m, id, "biking", width[0..1], id, id)
+    if !closed {
+        bike = bike.replace("<predecessor id=\"${id * m}\"/>", "").replace("<successor id=\"${id * m}\"/>", "")
+    }
+    let strip = if between.is_empty() { "" } else { lane_text(m, -2, between, width[0..1], -2, -2) }
+    circle(m, 0.0, section_text(m, 0.0, "${driving(m, -1, -1, -1)}$strip$bike", ""))
+}
+
+test "bike lanes that lead somewhere are on the map, both sides" {
+    let out = both(bike_ring(1, true, ""), bike_ring(-1, true, ""))?
+    let m = out
+    assert m.lanes.len() == 2 && !m.lanes[0].bikes_only && m.lanes[1].bikes_only
+    assert m.lanes[0].right == .None && m.lanes[1].left == .None && out.report.default_limit_lanes == 1
+    // Road and bike lane are one surface.
+    assert across(m, 40.0, 43.0, 45.9) == 0 && across(m, 40.0, 45.9, 46.1) == 1
+
+    // One that ends is surface and no more.
+    let cut = both(bike_ring(1, false, ""), bike_ring(-1, false, ""))?
+    assert cut.lanes.len() == 1 && skipped(cut.report, "lane:biking") == 1 && cut.report.cut_lanes == 0
+    assert across(cut, 40.0, 43.0, 45.9) == 0 && across(cut, 40.0, 45.9, 46.1) == 1
+
+    // One behind a sidewalk is not part of the road.
+    let apart = both(bike_ring(1, true, "sidewalk"), bike_ring(-1, true, "sidewalk"))?
+    assert apart.lanes.len() == 2 && across(apart, 40.0, 43.0, 43.6) == 1 && across(apart, 40.0, 43.6, 49.0) == 0
+}
+
+test "mutated signals and crosswalks never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for round in 0u64..16 {
+        let m: i64 = if round % 2 == 0 { 1 } else { -1 }
+        let extra = four_lights(m)
+        let all: [(str, i64); 3] = [("1", 9), ("2", 2), ("3", 1)]
+        extra.root = controllers(all[0..3])
+        extra.roads.push(("a", crosswalk_text(116.0)))
+        extra.roads.push(("b", signal_text(m, "9", "1000001", 116.0, "+", 0)))
+        extra.roads.push(("b", signal_text(m, "8", "206", 3.0, "-", 0)))
+        // Only the parts with signals, or most changes would hit the roads.
+        for e in mut extra.roads {
+            if rng.range_u64(0, 3) == 0 {
+                e.1 = mutate(e.1, mut rng, 1)
+            }
+        }
+        if round % 4 == 0 {
+            extra.root = mutate(extra.root, mut rng, 2)
+        }
+        // One more that no change above has hit, and that cannot be used: off its road, or facing nowhere.
+        let words: [str; 4] = ["sideways", "", "+-", "0"]
+        let off = if rng.range_u64(0, 2) == 0 { -1.0 - rng.range_f64(0.0, 1000.0) } else { ARM + 1.0 + rng.range_f64(0.0, 1000.0) }
+        let (s, faces) = if rng.range_u64(0, 2) == 0 { (off, "+") } else { (ARM - 5.0, words[rng.range_u64(0, 4)].clone()) }
+        extra.roads.push(("a", signal_text(m, "77", "1000009", s, faces, 0)))
+        match try import(cross_file(m, extra)) {
+            .Ok(out) => {
+                assert skipped(out.report, "signal:1000009") > 0
+            }
+            .Err(e) => assert !e.what.is_empty(),
+        }
+    }
+}
+
+test "a light finds the junction ahead past a branch that ends" {
+    // "a" parts into "b", which ends, and "c", which leads to the junction with "d".
+    let doc = parse("<OpenDRIVE>${way("a", 0, "<signals><signal id=\"1\" type=\"1000001\" s=\"15\" t=\"-4\" orientation=\"+\"/></signals>", "")}${way("b", 20, "", "a")}${way("c", 20, "", "a")}${way("d", 40, "", "c")}<junction id=\"j\"><connection id=\"0\" incomingRoad=\"c\" connectingRoad=\"d\" contactPoint=\"start\"><laneLink from=\"-1\" to=\"-1\"/></connection></junction></OpenDRIVE>")?
+    let map = doc.lane_map(.{})?
+    assert map.marks.len() == 1 && map.marks[0].kind == .Signals
+    assert doc.roads[map.lanes[map.marks[0].at[0].lane.to_u64()].road].id == "c"
+}
+
+/// 20 m eastwards from `x`, with one lane, after the road `before`.
+fn way(id: str, x: i64, signals: str, before: str) -> str {
+    let link = if before.is_empty() { "" } else { "<link><predecessor elementType=\"road\" elementId=\"$before\" contactPoint=\"end\"/></link>" }
+    let lane_link = if before.is_empty() { "" } else { "<link><predecessor id=\"-1\"/></link>" }
+    "<road id=\"$id\" length=\"20\">$link<planView><geometry s=\"0\" x=\"$x\" y=\"0\" hdg=\"0\" length=\"20\"><line/></geometry></planView><lanes><laneSection s=\"0\"><right><lane id=\"-1\" type=\"driving\">$lane_link<width sOffset=\"0\" a=\"3.5\" b=\"0\" c=\"0\" d=\"0\"/></lane></right></laneSection></lanes>$signals</road>"
+}

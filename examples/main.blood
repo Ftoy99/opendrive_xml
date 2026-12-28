@@ -1,0 +1,35 @@
+/// Says what is in an OpenDRIVE file: `blood run town.main -- examples/town.xodr`
+namespace town
+
+/// A few lines about the roads of a `.xodr` file and the lanes they make.
+fn describe(text: str) -> str fails { opendrive_xml.Error } {
+    let doc = opendrive_xml.parse(text)?
+    let out = "${doc.roads.len()} roads, ${doc.junctions.len()} junctions, ${doc.controllers.len()} controllers\n"
+    for road in doc.roads {
+        if road.length > 100.0 {
+            let middle = road.pose_at(0.5 * road.length, 0.0)
+            out.push("road ${road.id}: ${std.f64.round(road.length)} m, its middle at ${std.f64.round(middle.x)}, ${std.f64.round(middle.y)}\n")
+        }
+    }
+    let map = doc.lane_map(.{})?
+    out.push("${map.lanes.len()} lanes, ${std.f64.round(map.report.lane_metres)} m, ${map.road_edges.len()} road edges\n")
+    for i in 0..map.lanes.len() {
+        if map.lanes[i].sign == .Stop {
+            out.push("stop sign at the end of lane $i\n")
+        }
+    }
+    for mark in map.marks {
+        out.push(match mark.kind {
+            .Signals => "lights for ${mark.at.len()} lanes at a junction\n",
+            .Crossing => "crosswalk\n",
+            .SignalCrossing => "lights at a crossing\n",
+        })
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, opendrive_xml.Error } {
+    let args = std.os.args()
+    let path = if args.is_empty() { "examples/town.xodr" } else { args[0].clone() }
+    std.sys.Stdio.write_out(describe(std.sys.Fs.read_text(path)?)?)?
+}

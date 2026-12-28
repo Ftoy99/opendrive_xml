@@ -1,0 +1,321 @@
+/// Signs, lights and crosswalks of the file: signs go on the map, the others become marks.
+namespace opendrive_xml
+
+/// A sign or light further from the junction than this does not belong to it.
+const SIGNAL_REACH: f64 = 50.0
+/// Whether a signal is for the lane `id`, which runs along s if `forward`. Where the file names
+/// lanes of one direction only, those count: the orientation then says the same, or is wrong.
+priv fn RoadSignal.is_for(g: RoadSignal, id: i64, forward: bool) -> bool {
+    let named = g.lanes.is_empty()
+    let left = false
+    let right = false
+    for l in g.lanes {
+        named = named || (id >= l.0 && id <= l.1)
+        left = left || l.1 > 0
+        right = right || l.0 < 0
+    }
+    named && (left != right || (if forward { g.along } else { g.against }))
+}
+
+/// The meaning of every signal by id, for references to it.
+priv fn meanings(doc: Document) -> Map<str, Meaning> {
+    let out: Map<str, Meaning> = Map.new()
+    for road in doc.roads {
+        for g in road.signals {
+            if g.meaning is .Some(meaning) {
+                out.insert(g.id.clone(), meaning)
+            }
+        }
+    }
+    out
+}
+
+/// Speed limit signs, for lanes to which the file gives no limit otherwise: from the sign to the
+/// next one or the end of the road. A lane has one limit, that at its middle.
+priv fn speed_signs(doc: Document, mut net: Net, mut skipped: Map<str, u64>) {
+    let known = meanings(doc)
+    // By road and signal: the limit, if it is one, and whether a lane has it.
+    let limits: Vec<Vec<Option<f64>>> = []
+    let used: Vec<Vec<bool>> = []
+    for road in doc.roads {
+        let list: Vec<Option<f64>> = []
+        for g in road.signals {
+            list.push(match g.meaning ?? (known.lookup(g.id) ?? Meaning.Light) {
+                .Limit { max_mps } => .Some(max_mps),
+                _ => .None,
+            })
+        }
+        used.push(Vec.filled(list.len(), false))
+        limits.push(list)
+    }
+    for piece in mut net.pieces {
+        let road: view Road = doc.roads[piece.road]
+        if !piece.default_speed || piece.bikes {
+            continue
+        }
+        let si = piece.section
+        let end = if si + 1 < road.sections.len() { road.sections[si + 1].s } else { road.length }
+        let middle = 0.5 * (road.sections[si].s + end)
+        // The last one that traffic passes, and where.
+        let best: Option<u64> = .None
+        let place = -std.f64.INFINITY
+        for i in 0..road.signals.len() {
+            let g: view RoadSignal = road.signals[i]
+            let driven = if piece.forward { g.s } else { -g.s }
+            let is_past = driven <= (if piece.forward { middle } else { -middle })
+            if limits[piece.road][i].is_some() && is_past && driven >= place && RoadSignal.is_for(g, piece.id, piece.forward) {
+                best = .Some(i)
+                place = driven
+            }
+        }
+        if best is .Some(i) {
+            piece.speed = limits[piece.road][i] ?? piece.speed
+            piece.default_speed = false
+            used[piece.road][i] = true
+        }
+    }
+    for r in 0..doc.roads.len() {
+        for i in 0..used[r].len() {
+            if limits[r][i].is_some() && !used[r][i] {
+                count(mut skipped, doc.roads[r].signals[i].what)
+            }
+        }
+    }
+}
+
+/// Metres along a lane of the map to its point nearest to (x, y).
+priv fn nearest_on(m: LaneMap, lane: u32, x: f64, y: f64) -> f32 {
+    let points: view Vec<Point> = m.lanes[lane.to_u64()].points
+    let at: f64 = 0.0
+    let best: f64 = 0.0
+    let least = std.f64.INFINITY
+    for k in 1..points.len() {
+        let a = points[k - 1]
+        let b = points[k]
+        let p = Xy { x: a.x.to_f64(), y: a.y.to_f64() }
+        let q = Xy { x: b.x.to_f64(), y: b.y.to_f64() }
+        let length = Xy.distance(p, q)
+        let t = if length > 0.0 {
+            std.f64.clamp(((x - p.x) * (q.x - p.x) + (y - p.y) * (q.y - p.y)) / (length * length), 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let gap = Xy.distance(mix(p, q, t), Xy { x, y })
+        if gap < least {
+            least = gap
+            best = at + t * length
+        }
+        at += length
+    }
+    best.to_f32()
+}
+
+/// Lanes looked at to find the junction ahead of one signal.
+const MAX_AHEAD: u64 = 64
+
+/// Lanes and their links as `place_signals` needs them.
+priv struct Ways {
+    successors: Vec<Vec<u64>>,
+    new_index: Vec<u32>,
+    /// By road: leads through a junction.
+    connecting: Vec<bool>,
+}
+
+/// The lane that leads into the next junction, for traffic `left` metres before the end of `from`.
+/// Where lanes part, the first way that reaches one counts. None if there is no junction within
+/// `SIGNAL_REACH`, or not among the first `MAX_AHEAD` lanes.
+priv fn Ways.approach(w: Ways, net: Net, from: u64, left: f64) -> Option<u64> {
+    let todo: Vec<(u64, f64)> = [(from, left)]
+    let seen: Set<u64> = Set.new()
+    while !todo.is_empty() {
+        let (at, ahead) = todo.pop() ?? (from, left)
+        if ahead > SIGNAL_REACH || !seen.insert(at) {
+            continue
+        }
+        if seen.len() > MAX_AHEAD {
+            break
+        }
+        // Backwards, so that the first is taken next.
+        let n = w.successors[at].len()
+        for i in 0..n {
+            let k = w.successors[at][n - 1 - i]
+            if w.new_index[k] == std.u32.MAX {
+                continue
+            }
+            if w.connecting[net.pieces[k].road] {
+                return .Some(at)
+            }
+            todo.push((k, ahead + net.pieces[k].length))
+        }
+    }
+    .None
+}
+
+/// Puts stop, give way and priority signs on the lanes of `map` and returns the lights and
+/// crosswalks. Speed limits are done, by `speed_signs`.
+priv fn place_signals(doc: Document, net: Net, successors: Vec<Vec<u64>>, new_index: Vec<u32>, mut map: LaneMap, mut skipped: Map<str, u64>) -> Vec<Mark> {
+    let known = meanings(doc)
+    let w = Ways { successors: successors.clone(), new_index: new_index.clone(), connecting: Vec.filled(doc.roads.len(), false) }
+    let via: Set<str> = Set.new()
+    for c in doc.connections {
+        if !c.direct {
+            let _ = via.insert(c.connecting.clone())
+        }
+    }
+    for r in 0..doc.roads.len() {
+        w.connecting[r] = via.contains(doc.roads[r].id)
+    }
+    let before: Vec<Vec<u64>> = []
+    for _ in net.pieces {
+        before.push([])
+    }
+    for i in 0..net.pieces.len() {
+        for next in successors[i] {
+            before[next].push(i)
+        }
+    }
+    // Some lane that leads into each, those that are joined over included.
+    let first_before = Vec.filled(net.pieces.len(), std.u64.MAX)
+    for i in 0..net.pieces.len() {
+        for next in net.successors[i] {
+            first_before[next] = std.num.min(first_before[next], i)
+        }
+    }
+    let group_of = groups_of(doc)
+    let group_used = Vec.filled(doc.controllers.len(), false)
+    let marks: Vec<Mark> = []
+    for r in 0..doc.roads.len() {
+        let road: view Road = doc.roads[r]
+        for g in road.signals {
+            let .Some(meaning) = (if g.meaning.is_some() { g.meaning } else { known.lookup(g.id) }) else {
+                count(mut skipped, g.what)
+                continue
+            }
+            if meaning is .Limit { .. } {
+                continue
+            }
+            let si = section_at(road, g.s)
+            let ends = (road.sections[si].s, if si + 1 < road.sections.len() { road.sections[si + 1].s } else { road.length })
+            // The lanes that lead into the junction, or through it, and where the signal stands.
+            let approaches: Vec<u64> = []
+            let through: Vec<u64> = []
+            let places: Vec<LanePosition> = []
+            for i in 0..road.sections[si].lanes.len() {
+                let .Some(on) = net.index[r][si][i] else { continue }
+                let piece: view Piece = net.pieces[on]
+                let p = on
+                for _ in 0..8 {
+                    // Files often end a road with a very short lane section, and signals stand there.
+                    if net.pieces[p].length < MIN_LANE && first_before[p] != std.u64.MAX {
+                        p = first_before[p]
+                    }
+                }
+                if new_index[p] == std.u32.MAX || piece.bikes || !RoadSignal.is_for(g, piece.id, piece.forward) {
+                    continue
+                }
+                if w.connecting[r] {
+                    through.push(p)
+                    for a in before[p] {
+                        if new_index[a] != std.u32.MAX && !approaches.contains(a) {
+                            approaches.push(a)
+                        }
+                    }
+                    continue
+                }
+                let pose = frame_at(road, g.s).pose
+                places.push(LanePosition { lane: new_index[p], metres: nearest_on(map, new_index[p], pose.x, pose.y) })
+                let left = if piece.forward { ends.1 - g.s } else { g.s - ends.0 }
+                if w.approach(net, p, left) is .Some(a) && !approaches.contains(a) {
+                    approaches.push(a)
+                }
+            }
+            match meaning {
+                .Light => {
+                    let lit = if through.is_empty() { approaches } else { through }
+                    if !lit.is_empty() {
+                        let group = group_of.lookup(g.id)
+                        if group is .Some(number) {
+                            group_used[number.to_u64()] = true
+                        }
+                        let at: Vec<LanePosition> = []
+                        for p in lit {
+                            at.push(LanePosition { lane: new_index[p], metres: 0.0 })
+                        }
+                        marks.push(Mark { kind: .Signals, at, group })
+                    } else if !places.is_empty() {
+                        marks.push(Mark { kind: .SignalCrossing, at: places })
+                    } else {
+                        count(mut skipped, g.what)
+                    }
+                }
+                .Sign { sign } => {
+                    for p in approaches {
+                        let lane = new_index[p].to_u64()
+                        // Where two signs stand, the stricter one holds.
+                        if strictness(sign) > strictness(map.lanes[lane].sign) {
+                            map.lanes[lane].sign = sign
+                        }
+                    }
+                    if approaches.is_empty() {
+                        count(mut skipped, g.what)
+                    }
+                }
+                .Limit { .. } => {}
+            }
+        }
+        for s in road.crosswalks {
+            let si = section_at(road, s)
+            let pose = frame_at(road, s).pose
+            let place: Option<LanePosition> = .None
+            for i in 0..road.sections[si].lanes.len() {
+                if place.is_none() && net.index[r][si][i] is .Some(p) && new_index[p] != std.u32.MAX && !net.pieces[p].bikes {
+                    place = .Some(LanePosition { lane: new_index[p], metres: nearest_on(map, new_index[p], pose.x, pose.y) })
+                }
+            }
+            match place {
+                .Some(at) => marks.push(Mark { kind: .Crossing, at: [at] }),
+                .None => count(mut skipped, "object:crosswalk"),
+            }
+        }
+    }
+    for used in group_used {
+        if !used {
+            count(mut skipped, "controller")
+        }
+    }
+    marks
+}
+
+priv fn strictness(sign: Sign) -> u8 {
+    match sign {
+        .None => 0,
+        .Priority => 1,
+        .Yield => 2,
+        .Stop => 3,
+    }
+}
+
+/// By signal id: the number of the controller that switches it. Controllers are numbered by their
+/// sequence, then by their order in the file.
+priv fn groups_of(doc: Document) -> Map<str, u32> {
+    let sequences: Map<str, f64> = Map.new()
+    for s in doc.sequences {
+        sequences.insert(s.1.clone(), s.2)
+    }
+    let order: Vec<(f64, u64)> = []
+    for i in 0..doc.controllers.len() {
+        order.push((sequences.lookup(doc.controllers[i].id) ?? doc.controllers[i].sequence, i))
+    }
+    order.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) }
+    }
+    let group_of: Map<str, u32> = Map.new()
+    for number in 0..order.len() {
+        for id in doc.controllers[order[number].1].signals {
+            if group_of.lookup(id) is .None {
+                group_of.insert(id.clone(), number.to_u32())
+            }
+        }
+    }
+    group_of
+}

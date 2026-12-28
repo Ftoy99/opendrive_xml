@@ -1,0 +1,118 @@
+/// One job on one file, or on the invented town, for timing and profiling:
+/// `blood run bench.main -- map examples/town.xodr`. The job `town` prints that town instead.
+namespace bench
+
+/// Routes looked for by `points`, and by the job `routes`.
+const ROUTES: u64 = 300
+
+/// What `compare.py` holds against other packages, a line each:
+/// `P road s x y heading z` for the reference line, `C road s lane x y z` for the middle of a lane,
+/// `N road s x y` for the place on that road that is found from that middle, `M road section lane s kind`
+/// for a road mark, `L road section lane road section lane` for the way from one driving lane to the next,
+/// `W road section lane metres` for a lane's length, and `R` with two lanes and the metres between where
+/// they start, -1 if there is no way.
+fn points(doc: opendrive_xml.Document) -> str fails { opendrive_xml.Error } {
+    let out = ""
+    let index = doc.road_index()?
+    for r in 0..doc.roads.len() {
+        let road = doc.roads[r].clone()
+        // Not on whole metres, where records tend to start: there either record would be right.
+        let s: f64 = 0.37
+        while s < road.length {
+            let p = road.pose_at(s, 0.0)
+            out.push("P\t${road.id}\t$s\t${p.x}\t${p.y}\t${p.heading}\t${p.z}\n")
+            let lanes = road.sections[road.section_at(s)].lanes.clone()
+            let borders = road.borders_at(s)
+            for i in 0..lanes.len() {
+                let c = road.pose_at(s, 0.5 * (borders[i] + borders[i + 1]))
+                out.push("C\t${road.id}\t$s\t${lanes[i].id}\t${c.x}\t${c.y}\t${c.z}\n")
+                for place in index.near(doc, c.x, c.y, 60.0) {
+                    if place.road == r {
+                        out.push("N\t${road.id}\t${place.s}\t${c.x}\t${c.y}\n")
+                    }
+                }
+            }
+            s += 2.0
+        }
+        for section in road.sections {
+            for m in section.center_marks {
+                out.push("M\t${road.id}\t${section.s}\t0\t${m.s}\t${m.kind}\n")
+            }
+            for lane in section.lanes {
+                for m in lane.marks {
+                    out.push("M\t${road.id}\t${section.s}\t${lane.id}\t${m.s}\t${m.kind}\n")
+                }
+            }
+        }
+    }
+    let map = doc.lane_map(.{})?
+    let names: Vec<str> = []
+    for lane in map.lanes {
+        names.push("${doc.roads[lane.road].id}\t${doc.roads[lane.road].sections[lane.section].s}\t${lane.id}")
+    }
+    for i in 0..map.lanes.len() {
+        let alone = map.route(i, i, .{})
+        out.push("W\t${names[i]}\t${if alone is .Some(route) { route.metres } else { -1.0 }}\n")
+        for next in map.lanes[i].successors {
+            out.push("L\t${names[i]}\t${names[next.to_u64()]}\n")
+        }
+    }
+    for k in 0..ROUTES {
+        let (a, b) = (k * 7919 % map.lanes.len(), k * 104729 / 7 % map.lanes.len())
+        let metres: f64 = -1.0
+        if map.route(a, b, .{}) is .Some(way) && map.route(b, b, .{}) is .Some(last) {
+            metres = way.metres - last.metres
+        }
+        out.push("R\t${names[a]}\t${names[b]}\t$metres\n")
+    }
+    out
+}
+
+/// The job's result as text.
+fn run(job: str, text: str) -> str fails { opendrive_xml.Error } {
+    let doc = opendrive_xml.parse(text)?
+    if job == "points" {
+        return points(doc)?
+    }
+    if job == "write" {
+        return doc.write()?
+    }
+    if job == "near" {
+        let index = doc.road_index()?
+        let found: u64 = 0
+        for road in doc.roads {
+            let p = road.pose_at(0.5 * road.length, 3.0)
+            found += index.near(doc, p.x, p.y, 20.0).len()
+        }
+        return "${doc.roads.len()} points, $found places"
+    }
+    if job == "routes" {
+        let map = doc.lane_map(.{})?
+        let found: u64 = 0
+        for k in 0..ROUTES {
+            found += if map.route(k * 7919 % map.lanes.len(), k * 104729 / 7 % map.lanes.len(), .{}).is_some() { 1 } else { 0 }
+        }
+        return "$ROUTES asked, $found routes"
+    }
+    let out = "${doc.roads.len()} roads"
+    if job == "map" {
+        let map = doc.lane_map(.{})?
+        out.push(", ${map.lanes.len()} lanes, ${map.road_edges.len()} edges, ${map.report.cut_lanes} cut")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let job = if args.is_empty() { "read" } else { args[0].clone() }
+    let text = if args.len() > 1 { std.sys.Fs.read_text(args[1])? } else { town() }
+    if job == "town" {
+        std.sys.Stdio.write_out(text)?
+        return
+    }
+    let out = match try run(job, text) {
+        .Ok(out) => out,
+        .Err(e) => "${e.kind}: road ${e.road} lane ${e.lane}: ${e.what}",
+    }
+    std.sys.Stdio.write_out("$out\n")?
+}

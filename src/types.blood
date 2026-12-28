@@ -1,0 +1,264 @@
+/// The road network as an OpenDRIVE file describes it, the limits on files, and errors.
+///
+/// Lengths and positions are in metres, angles in radians, speeds in metres per second, as in
+/// OpenDRIVE. `s` runs along a road's reference line, `t` to the left of it.
+namespace opendrive_xml
+
+pub const MAX_BYTES: u64 = 268435456
+pub const MAX_ELEMENTS: u64 = 10000000
+/// Levels of nesting.
+pub const MAX_DEPTH: u64 = 64
+/// Attributes of one element.
+pub const MAX_ATTRIBUTES: u64 = 64
+pub const MAX_ROADS: u64 = 1000000
+/// Left plus right lanes of one lane section.
+pub const MAX_SECTION_LANES: u64 = 32
+/// Metres.
+pub const MAX_ROAD_LENGTH: f64 = 100000.0
+/// Any number in the file.
+pub const MAX_NUMBER: f64 = 10000000.0
+/// Total heading change of one arc or spiral, in radians.
+pub const MAX_TURN: f64 = 100.0
+/// Largest step between the end of one plan view record and the start of the next, in metres.
+pub const MAX_PLAN_JUMP: f64 = 1.0
+/// Signals and crosswalks of one road that are read; the rest are counted.
+pub const MAX_ROAD_SIGNALS: u64 = 1000
+/// Parking spaces and buildings of one road that are read; the rest are counted.
+pub const MAX_ROAD_OBJECTS: u64 = 1000
+/// Road marks of one lane, and lines of one mark; the rest are counted.
+pub const MAX_LANE_MARKS: u64 = 1000
+pub const MAX_MARK_LINES: u64 = 16
+/// Linked lanes further apart than this are not joined, and what lies further off the ends of
+/// its road is not read. Metres.
+pub const MAX_JOIN: f64 = 0.5
+
+/// What sort of fault an `Error` is.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// Not well-formed XML.
+    Syntax,
+    /// Well-formed, but not an OpenDRIVE road network.
+    Document,
+    /// A required element or value is not there.
+    Missing,
+    /// A value does not parse or is out of range.
+    BadValue,
+    /// One of the `MAX_*` limits.
+    Limit,
+    /// A link to something that does not exist or does not fit.
+    Reference,
+    /// Some roads drive on the right and others on the left.
+    MixedRule,
+    /// Roads or lanes with an impossible shape.
+    Geometry,
+    /// Valid OpenDRIVE that this package cannot read.
+    Unsupported,
+    /// No lane to drive on is left. Only from `Document.lane_map`.
+    Empty,
+}
+
+/// Why a file could not be read, or no lane map built. `road` is empty and `lane` 0 where the
+/// error is not about one.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub road: str
+    pub lane: i64
+    pub what: str
+}
+
+/// `a + b ds + c ds² + d ds³`, where `ds` is the distance from `s`.
+@derive(Copy, Eq, Show)
+pub struct Poly { pub s: f64, pub a: f64, pub b: f64, pub c: f64, pub d: f64 }
+
+/// The curve of one plan view record, from its own start and heading. Curvatures are in 1/m,
+/// positive to the left.
+@derive(Copy, Eq)
+pub enum Shape {
+    Line,
+    Arc { curvature: f64 },
+    Spiral { start: f64, end: f64 },
+    Poly3 { a: f64, b: f64, c: f64, d: f64 },
+    /// Four coefficients each. The parameter runs from 0 to 1 if `normalized`, else to the length.
+    ParamPoly3 { u: [f64; 4], v: [f64; 4], normalized: bool },
+}
+
+/// One plan view record.
+@derive(Eq)
+pub struct Geometry { pub s: f64, pub x: f64, pub y: f64, pub hdg: f64, pub length: f64, pub shape: Shape }
+
+/// A road's link: to a junction, or to another road's start or end.
+@derive(Eq, Show)
+pub struct RoadLink { pub junction: bool, pub id: str, pub at_end: bool }
+
+/// One painted line of a road mark that has several, or dashes of a set length.
+@derive(Copy, Eq, Show)
+pub struct MarkLine {
+    /// Painted, and left free before the next.
+    pub length: f64
+    pub space: f64
+    /// To the left of the border that the mark is on.
+    pub t: f64
+    /// Where the first begins, from the start of the mark.
+    pub s: f64
+    pub width: f64
+}
+
+/// What is painted on the outer border of a lane, from `s` to the next mark.
+@derive(Eq, Show)
+pub struct RoadMark {
+    /// Counts from the start of the lane section.
+    pub s: f64
+    /// Such as `solid`, `broken` or `solid broken`, or `none`.
+    pub kind: str
+    pub color: str
+    pub width: f64
+    /// Empty where the file has nothing more precise than `kind`.
+    pub lines: Vec<MarkLine>
+}
+
+/// One lane of one lane section.
+@derive(Eq, Show)
+pub struct RoadLane {
+    pub id: i64
+    /// The `type` of the lane, such as `driving` or `sidewalk`.
+    pub kind: str
+    /// `s` counts from the start of the lane section.
+    pub widths: Vec<Poly>
+    /// The lowest of the lane's own speed limits.
+    pub limit_mps: Option<f64>
+    pub predecessors: Vec<i64>
+    pub successors: Vec<i64>
+    pub marks: Vec<RoadMark>
+}
+
+/// Lanes from the leftmost to the rightmost, the centre lane left out. The first `left` of them
+/// are left of it.
+@derive(Eq, Show)
+pub struct Section {
+    pub s: f64
+    pub lanes: Vec<RoadLane>
+    pub left: u64
+    /// Painted on the centre lane.
+    pub center_marks: Vec<RoadMark>
+}
+
+/// The speed limit of a road from `s` on, none where the file says there is none.
+@derive(Copy, Eq, Show)
+pub struct SpeedFrom { pub s: f64, pub limit_mps: Option<f64> }
+
+/// In ascending order of strictness.
+@derive(Copy, Eq, Show)
+pub enum Sign { None, Priority, Yield, Stop }
+
+/// What a `<signal>` means.
+@derive(Copy, Eq, Show)
+pub enum Meaning {
+    Light,
+    Sign { sign: Sign },
+    Limit { max_mps: f64 },
+}
+
+/// A `<signal>` this package knows, or a `<signalReference>`, which has no meaning of its own.
+@derive(Eq, Show)
+pub struct RoadSignal {
+    pub id: str
+    pub meaning: Option<Meaning>
+    pub s: f64
+    pub t: f64
+    /// Whether it is for traffic along `s`, and against it.
+    pub along: bool
+    pub against: bool
+    /// Lane ids, both ends included. Empty: all.
+    pub lanes: Vec<(i64, i64)>
+    /// What it is counted as when it cannot be used, such as `signal:206`.
+    pub what: str
+}
+
+/// A corner of an outline: along the road and to its left, or from the object's own middle.
+@derive(Copy, Eq, Show)
+pub struct Corner { pub u: f64, pub v: f64, pub on_road: bool }
+
+/// An `<object>` that is a building or a parking space.
+@derive(Eq, Show)
+pub struct RoadObject {
+    pub building: bool
+    pub s: f64
+    pub t: f64
+    /// Relative to the road.
+    pub heading: f64
+    /// 0 where the file does not say.
+    pub length: f64
+    pub width: f64
+    pub outline: Vec<Corner>
+    /// What it is counted as when it cannot be used, such as `object:building`.
+    pub what: str
+}
+
+@derive(Eq)
+pub struct Road {
+    pub id: str
+    /// The junction that the road is part of.
+    pub junction: Option<str>
+    pub length: f64
+    pub left_hand: bool
+    pub predecessor: Option<RoadLink>
+    pub successor: Option<RoadLink>
+    pub speeds: Vec<SpeedFrom>
+    pub geometry: Vec<Geometry>
+    /// Where the centre lane is, to the left of the reference line.
+    pub offsets: Vec<Poly>
+    /// Height of the reference line.
+    pub elevations: Vec<Poly>
+    /// How far the road leans, in radians. Positive: its left side is higher.
+    pub superelevations: Vec<Poly>
+    pub sections: Vec<Section>
+    pub signals: Vec<RoadSignal>
+    /// The `s` of each.
+    pub crosswalks: Vec<f64>
+    pub objects: Vec<RoadObject>
+}
+
+/// Lights that switch together. Those of one junction take turns in order of `sequence`.
+@derive(Eq, Show)
+pub struct Controller { pub id: str, pub sequence: f64, pub signals: Vec<str> }
+
+/// One way through a junction. `at_end`: which end of the connecting road is entered. `links` are
+/// pairs of lane ids, from the incoming to the connecting road. In a direct junction the two roads
+/// touch, `connecting` is the linked road, and the links hold in both directions.
+@derive(Eq, Show)
+pub struct Connection {
+    pub junction: str
+    pub incoming: str
+    pub connecting: str
+    pub at_end: bool
+    pub direct: bool
+    pub links: Vec<(i64, i64)>
+}
+
+/// A whole file in memory, in file order, with every value checked. `lane_map` relies on those
+/// checks: if you change a document, keep its records in order and its lane ids without gaps.
+pub struct Document {
+    pub roads: Vec<Road>
+    /// The ids.
+    pub junctions: Vec<str>
+    pub connections: Vec<Connection>
+    pub controllers: Vec<Controller>
+    /// Sequence numbers that junctions give to controllers: the junction, the controller, the number.
+    pub sequences: Vec<(str, str, f64)>
+    /// Everything in the file that was not read, counted by kind.
+    pub skipped: Map<str, u64>
+}
+
+priv fn bad(kind: ErrorKind, road: str, what: str) -> Error {
+    Error { kind, road: road.clone(), lane: 0, what: what.clone() }
+}
+
+priv fn bad_lane(kind: ErrorKind, road: str, lane: i64, what: str) -> Error {
+    Error { kind, road: road.clone(), lane, what: what.clone() }
+}
+
+priv fn count(mut skipped: Map<str, u64>, what: str) {
+    let n = skipped.lookup(what) ?? 0
+    skipped.insert(what.clone(), n + 1)
+}

@@ -1,0 +1,284 @@
+/// Plan view curves, and positions along and beside a road.
+namespace opendrive_xml
+
+/// A place on a road and how the road lies there, in metres and radians.
+@derive(Copy, Eq, Show)
+pub struct RoadPose {
+    pub x: f64
+    pub y: f64
+    pub heading: f64
+    pub z: f64 = 0.0
+    /// Positive: uphill along `s`.
+    pub pitch: f64 = 0.0
+    /// Positive: the left side is higher.
+    pub roll: f64 = 0.0
+}
+
+/// Five-point Gauss-Legendre nodes and weights on [-1, 1].
+const NODES: [f64; 5] = [-0.906179845938664, -0.5384693101056831, 0.0, 0.5384693101056831, 0.906179845938664]
+const WEIGHTS: [f64; 5] = [0.23692688505618908, 0.47862867049936647, 0.5688888888888889, 0.47862867049936647, 0.23692688505618908]
+
+/// End point of a clothoid starting at the origin heading east, with curvature `k0 + rate * s`.
+priv fn clothoid(k0: f64, rate: f64, s: f64) -> (f64, f64) {
+    // At most half a radian of turning per panel; `MAX_TURN` bounds the number of panels.
+    let turn = (std.f64.abs(k0) + std.f64.abs(rate) * s) * s
+    let panels = (turn / 0.5).to_u64() + 1
+    let h = s / panels.to_f64()
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for p in 0..panels {
+        for i in 0..5 {
+            let at = h * (p.to_f64() + 0.5 * (NODES[i] + 1.0))
+            let (sin, cos) = std.f64.sin_cos(at * (k0 + 0.5 * rate * at))
+            x += 0.5 * h * WEIGHTS[i] * cos
+            y += 0.5 * h * WEIGHTS[i] * sin
+        }
+    }
+    (x, y)
+}
+
+priv fn cubic(c: [f64; 4], p: f64) -> f64 {
+    c[0] + p * (c[1] + p * (c[2] + p * c[3]))
+}
+
+priv fn slope(c: [f64; 4], p: f64) -> f64 {
+    c[1] + p * (2.0 * c[2] + 3.0 * p * c[3])
+}
+
+/// Arc length of `v(u)` from 0 to `u`.
+priv fn poly_length(v: [f64; 4], u: f64) -> f64 {
+    let h = u / 8.0
+    let total: f64 = 0.0
+    for p in 0..8 {
+        for i in 0..5 {
+            let d = slope(v, h * (p.to_f64() + 0.5 * (NODES[i] + 1.0)))
+            total += 0.5 * h * WEIGHTS[i] * std.f64.sqrt(1.0 + d * d)
+        }
+    }
+    total
+}
+
+/// Arc length of `(u(p), v(p))` from 0 to `p`.
+priv fn param_length(u: [f64; 4], v: [f64; 4], p: f64) -> f64 {
+    let h = p / 8.0
+    let total: f64 = 0.0
+    for k in 0..8 {
+        for i in 0..5 {
+            let at = h * (k.to_f64() + 0.5 * (NODES[i] + 1.0))
+            total += 0.5 * h * WEIGHTS[i] * std.f64.hypot(slope(u, at), slope(v, at))
+        }
+    }
+    total
+}
+
+/// The parameter `share` of the way along the curve from 0 to `end`. The parameter itself runs faster
+/// in some places than in others, also in files that say `arcLength`.
+priv fn param_at(u: [f64; 4], v: [f64; 4], end: f64, share: f64) -> f64 {
+    let goal = share * param_length(u, v, end)
+    let lo: f64 = 0.0
+    let hi = end
+    let p = share * end
+    // Newton's method, halving the bracket instead where that would leave it.
+    for _ in 0..40 {
+        let miss = param_length(u, v, p) - goal
+        if std.f64.abs(miss) <= 1.0e-10 {
+            break
+        }
+        if miss > 0.0 { hi = p } else { lo = p }
+        let next = p - miss / std.f64.hypot(slope(u, p), slope(v, p))
+        p = if next > lo && next < hi { next } else { 0.5 * (lo + hi) }
+    }
+    p
+}
+
+/// Pose `ds` metres along one plan view record.
+priv fn record_pose(g: Geometry, ds: f64) -> RoadPose {
+    let (u, v, h): (f64, f64, f64) = match g.shape {
+        .Line => (ds, 0.0, 0.0),
+        .Arc { curvature } => {
+            if std.f64.abs(curvature) < 1.0e-12 {
+                (ds, 0.0, 0.0)
+            } else {
+                let turn = curvature * ds
+                let half = std.f64.sin(0.5 * turn)
+                (std.f64.sin(turn) / curvature, 2.0 * half * half / curvature, turn)
+            }
+        },
+        .Spiral { start, end } => {
+            let rate = (end - start) / g.length
+            let (x, y) = clothoid(start, rate, ds)
+            (x, y, ds * (start + 0.5 * rate * ds))
+        },
+        .Poly3 { a, b, c, d } => {
+            let f: [f64; 4] = [a, b, c, d]
+            // The arc length is at least `u`, so the root lies in [0, ds].
+            let lo: f64 = 0.0
+            let hi = ds
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi)
+                if poly_length(f, mid) < ds {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            (lo, cubic(f, lo), std.f64.atan(slope(f, lo)))
+        },
+        .ParamPoly3 { u, v, normalized } => {
+            let p = param_at(u, v, if normalized { 1.0 } else { g.length }, ds / g.length)
+            let du = slope(u, p)
+            let dv = slope(v, p)
+            // Where both derivatives vanish, the direction is that of the next point.
+            let flat = du == 0.0 && dv == 0.0
+            let q = if flat { p + 1.0e-6 } else { p }
+            (cubic(u, p), cubic(v, p), std.f64.atan2(slope(v, q), slope(u, q)))
+        },
+    }
+    let (sin, cos) = std.f64.sin_cos(g.hdg)
+    RoadPose { x: g.x + u * cos - v * sin, y: g.y + u * sin + v * cos, heading: g.hdg + h }
+}
+
+/// How many records of an ascending list start at or before `s`.
+priv fn records_until(list: Vec<Poly>, s: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].s <= s {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Value at `s` of the last record starting at or before `from`, 0 before the first.
+priv fn evaluate(list: Vec<Poly>, from: f64, s: f64) -> f64 {
+    poly_at(in_force(list, from), s)
+}
+
+/// The plan view record in force at `s`.
+priv fn geometry_at(road: Road, s: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = road.geometry.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if road.geometry[mid].s <= s {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// The last record starting at or before `from`, all 0 before the first.
+priv fn in_force(list: Vec<Poly>, from: f64) -> Poly {
+    let after = records_until(list, from)
+    if after == 0 { Poly { s: 0.0, a: 0.0, b: 0.0, c: 0.0, d: 0.0 } } else { list[after - 1] }
+}
+
+priv fn poly_at(p: Poly, s: f64) -> f64 {
+    let d = s - p.s
+    p.a + d * (p.b + d * (p.c + d * p.d))
+}
+
+/// The road at one `s`: the reference line there, and which way a metre to the left of it leads.
+priv struct Frame { pose: RoadPose, sin: f64, cos: f64, side: f64, back: f64, up: f64 }
+
+fn Frame.at(f: Frame, t: f64) -> Xy {
+    Xy {
+        x: f.pose.x - f.sin * f.side * t - f.cos * f.back * t,
+        y: f.pose.y + f.cos * f.side * t - f.sin * f.back * t,
+        z: f.pose.z + f.up * t,
+    }
+}
+
+/// The frame at `s` on the plan view record `geometry`, with the given height and lean.
+priv fn frame(road: Road, geometry: u64, height: Poly, lean: Poly, s: f64) -> Frame {
+    let g: view Geometry = road.geometry[geometry]
+    let pose = record_pose(g, std.f64.clamp(s - g.s, 0.0, g.length))
+    let (sin, cos) = std.f64.sin_cos(pose.heading)
+    let ds = s - height.s
+    pose.z = poly_at(height, s)
+    let grade = height.b + ds * (2.0 * height.c + 3.0 * ds * height.d)
+    pose.pitch = std.f64.atan(grade)
+    pose.roll = poly_at(lean, s)
+    if pose.roll == 0.0 {
+        return Frame { pose, sin, cos, side: 1.0, back: 0.0, up: 0.0 }
+    }
+    // Turned about the road's own direction, which may lead uphill.
+    let (sin_roll, cos_roll) = std.f64.sin_cos(pose.roll)
+    let flat = 1.0 / std.f64.sqrt(1.0 + grade * grade)
+    Frame { pose, sin, cos, side: cos_roll, back: sin_roll * grade * flat, up: sin_roll * flat }
+}
+
+priv fn frame_at(road: Road, s: f64) -> Frame {
+    frame(road, geometry_at(road, s), in_force(road.elevations, s), in_force(road.superelevations, s), s)
+}
+
+/// The lane section in force at `s`.
+priv fn section_at(road: Road, s: f64) -> u64 {
+    let at: u64 = 0
+    for i in 0..road.sections.len() {
+        if road.sections[i].s <= s {
+            at = i
+        }
+    }
+    at
+}
+
+/// Width of lane `i` at `s`, never negative.
+priv fn lane_width(section: Section, i: u64, s: f64) -> f64 {
+    std.f64.max(evaluate(section.lanes[i].widths, s - section.s, s - section.s), 0.0)
+}
+
+/// Where lane `i` lies at `s`, to the left of the road: its side towards the middle, and the other.
+priv fn sides_of(road: Road, section: Section, i: u64, s: f64) -> (f64, f64) {
+    let edge = evaluate(road.offsets, s, s)
+    let left = i < section.left
+    for n in 0..section.lanes.len() {
+        let k = if left { section.left - 1 - n } else { section.left + n }
+        let width = lane_width(section, k, s)
+        let next = if left { edge + width } else { edge - width }
+        if k == i {
+            return (edge, next)
+        }
+        edge = next
+    }
+    (edge, edge)
+}
+
+/// The point `t` metres to the left of the reference line at `s`, along the road's surface, and how
+/// the road lies there. `s` is clamped to the road. `<shape>` records are not used.
+pub fn Road.pose_at(road: Road, s: f64, t: f64) -> RoadPose {
+    let f = frame_at(road, std.f64.clamp(s, 0.0, road.length))
+    let p = Frame.at(f, t)
+    let pose = f.pose
+    pose.x = p.x
+    pose.y = p.y
+    pose.z = p.z
+    pose
+}
+
+/// Where the lanes meet at `s`: how far to the left of the reference line each border is, the leftmost
+/// first. Lane `i` of the section lies between borders `i` and `i + 1`.
+pub fn Road.borders_at(road: Road, s: f64) -> Vec<f64> {
+    let section: view Section = road.sections[section_at(road, s)]
+    let n = section.lanes.len()
+    let out = Vec.filled(n + 1, evaluate(road.offsets, s, s))
+    for k in 0..section.left {
+        let i = section.left - 1 - k
+        out[i] = out[i + 1] + lane_width(section, i, s)
+    }
+    for i in section.left..n {
+        out[i + 1] = out[i] - lane_width(section, i, s)
+    }
+    out
+}
+
+/// The lane section at `s`, as a position in `Road.sections`.
+pub fn Road.section_at(road: Road, s: f64) -> u64 {
+    section_at(road, s)
+}
